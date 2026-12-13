@@ -1,6 +1,6 @@
 module github.com/OnyxAxisOwO/ObsidianArc
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/jackc/pgx/v5 v5.10.0
