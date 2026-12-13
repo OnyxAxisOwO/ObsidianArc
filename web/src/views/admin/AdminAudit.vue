@@ -580,7 +580,7 @@ onMounted(reload);
 
       <section v-if="opened.request" class="oa-audit-section">
         <h4>{{ t('auditRequest') }}</h4>
-        <pre class="oa-audit-request">{{ opened.request }}</pre>
+        <pre class="oa-audit-request">{{ maskLog(opened.request) }}</pre>
         <p class="oa-field-hint">{{ t('auditRequestHint') }}</p>
       </section>
 

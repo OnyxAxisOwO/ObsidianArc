@@ -114,7 +114,8 @@ func TestNewDeviceMailRequiresTheSettingMailAndAnAddress(t *testing.T) {
 	ctx := context.Background()
 	configured := mail.New(mail.Config{Host: "127.0.0.1", Port: 1, From: "arc@example.com", PublicURL: "https://arc.example.com"})
 
-	withAddress := user.User{Email: "owner@example.com"}
+	withAddress := user.User{Email: "owner@example.com", EmailVerified: true}
+	unverifiedAddress := user.User{Email: "victim@example.com", EmailVerified: false}
 	noAddress := user.User{}
 
 	cases := []struct {
@@ -127,6 +128,7 @@ func TestNewDeviceMailRequiresTheSettingMailAndAnAddress(t *testing.T) {
 		{"setting off, mail configured, has address", false, configured, withAddress, false},
 		{"setting on, mail not configured, has address", true, mail.New(mail.Config{}), withAddress, false},
 		{"setting on, mail configured, no address", true, configured, noAddress, false},
+		{"setting on, mail configured, unverified address", true, configured, unverifiedAddress, false},
 		{"setting on, mail configured, has address", true, configured, withAddress, true},
 	}
 	for _, tc := range cases {

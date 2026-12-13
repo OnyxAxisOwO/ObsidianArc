@@ -177,6 +177,36 @@ const panelError = ref('');
 // cleared when another account is opened, so it cannot land on the wrong one.
 const banDraft = ref('');
 const banBusy = ref(false);
+const walletDelta = ref<number | null>(null);
+const walletNote = ref('');
+const walletAllowNeg = ref(false);
+const walletBusy = ref(false);
+const walletFlash = ref('');
+
+async function adjustWallet(): Promise<void> {
+  const row = account.value;
+  if (!row || !walletDelta.value) return;
+  walletBusy.value = true;
+  walletFlash.value = '';
+  panelError.value = '';
+  try {
+    const res = await adminApi.adjustUserWallet(row.id, {
+      delta: walletDelta.value,
+      note: walletNote.value.trim(),
+      allow_negative: walletAllowNeg.value,
+    });
+    if (panelShows(row.id)) {
+      if (usage.value) usage.value = { ...usage.value, wallet: res.wallet };
+      walletDelta.value = null;
+      walletNote.value = '';
+      walletFlash.value = t('walletAdjusted', { balance: res.wallet.available.toFixed(4) });
+    }
+  } catch (failure) {
+    panelFailure(row, failure);
+  } finally {
+    walletBusy.value = false;
+  }
+}
 
 const account = ref<Account | null>(null);
 // The account as the form was loaded, or as the last save left it. Save diffs
@@ -405,6 +435,11 @@ async function open(id: string): Promise<void> {
   panelError.value = '';
   twoFactorFlash.value = '';
   banDraft.value = '';
+  walletDelta.value = null;
+  walletNote.value = '';
+  walletAllowNeg.value = false;
+  walletFlash.value = '';
+  walletBusy.value = false;
   conversationRead.invalidate();
   mode.value = 'account';
   conversationPage.value.page = 1;
@@ -1379,6 +1414,22 @@ const state = { q: '', role: '', status: '', group: '' };
         <p v-if="grantLabel" class="oa-group-flash ok" role="status">{{ grantLabel }}</p>
         <p v-if="rescheduleLabel" class="oa-group-flash ok" role="status">{{ rescheduleLabel }}</p>
         <p class="oa-field-hint">{{ t('rescheduleCardsHint') }}</p>
+      </AdminControlCard>
+
+      <AdminControlCard v-if="usage?.wallet" id="secWallet" :title="t('secWallet')">
+        <OaRow :title="t('walletAvailable')" :meta="`${usage.wallet.available.toFixed(4)} (${t('walletBalance')}: ${usage.wallet.balance.toFixed(4)})`" />
+        <OaNumberField v-model="walletDelta" :label="t('walletAdjustDelta')" :step="0.1" />
+        <OaTextField v-model="walletNote" :label="t('walletAdjustNote')" :max-length="200" />
+        <OaSwitchField v-model="walletAllowNeg" :label="t('walletAllowNegative')" />
+        <OaRow>
+          <button
+            type="button"
+            class="oa-btn small primary"
+            :disabled="walletBusy || !walletDelta"
+            @click="adjustWallet"
+          >{{ t('walletAdjustAction') }}</button>
+        </OaRow>
+        <p v-if="walletFlash" class="oa-group-flash ok" role="status">{{ walletFlash }}</p>
       </AdminControlCard>
 
       <AdminControlCard id="secProfile" :title="t('secProfile')">

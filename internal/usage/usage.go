@@ -48,11 +48,17 @@ type Record struct {
 	MessageID      string `json:"message_id"`
 	RequestID      string `json:"request_id"`
 
-	InputTokens     int     `json:"input_tokens"`
-	OutputTokens    int     `json:"output_tokens"`
-	ReasoningTokens int     `json:"reasoning_tokens"`
-	TotalTokens     int     `json:"total_tokens"`
-	Credits         float64 `json:"credits"`
+	InputTokens           int     `json:"input_tokens"`
+	OutputTokens          int     `json:"output_tokens"`
+	ReasoningTokens       int     `json:"reasoning_tokens"`
+	CacheReadTokens       int     `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens   int     `json:"cache_creation_tokens,omitempty"`
+	CacheCreation5mTokens int     `json:"cache_creation_5m_tokens,omitempty"`
+	CacheCreation1hTokens int     `json:"cache_creation_1h_tokens,omitempty"`
+	TotalTokens           int     `json:"total_tokens"`
+	Credits               float64 `json:"credits"`
+	CostMicros            int64   `json:"cost_micros,omitempty"`
+	BillingSource         string  `json:"billing_source,omitempty"`
 	// The provider reported no usage and the figures above were estimated
 	// from the text. See adapter.EstimatePrompt.
 	Estimated bool `json:"estimated,omitempty"`
@@ -88,18 +94,26 @@ func (s *Store) Write(ctx context.Context, record Record) error {
 		record.DurationMS = int(record.FinishedAt - record.StartedAt)
 	}
 
+	if record.BillingSource == "" {
+		record.BillingSource = "quota"
+	}
+
 	err := s.db.Tx(ctx, func(tx *database.Tx) error {
 		_, err := tx.Exec(ctx, `INSERT INTO usage_records
 		(id, user_id, group_id, provider_id, provider_name, model_id, model_name, model_ref,
 		 conversation_id, message_id, request_id,
 		 input_tokens, output_tokens, reasoning_tokens, total_tokens, credits, usage_estimated,
+		 cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens,
+		 cost_micros, billing_source,
 		 status, error_code, started_at, finished_at, duration_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			record.ID, record.UserID, record.GroupID, record.ProviderID, record.ProviderName,
 			record.ModelID, record.ModelName, record.ModelRef,
 			record.ConversationID, record.MessageID, record.RequestID,
 			record.InputTokens, record.OutputTokens, record.ReasoningTokens,
 			record.TotalTokens, record.Credits, record.Estimated,
+			record.CacheReadTokens, record.CacheCreationTokens, record.CacheCreation5mTokens, record.CacheCreation1hTokens,
+			record.CostMicros, record.BillingSource,
 			record.Status, record.ErrorCode, record.StartedAt, record.FinishedAt, record.DurationMS)
 		if err != nil {
 			return err
@@ -114,14 +128,18 @@ func (s *Store) Write(ctx context.Context, record Record) error {
 		_, err = tx.Exec(ctx, `INSERT INTO usage_rollup_hourly
 			(hour_ts, user_id, model_id, provider_id, group_id, status,
 			 requests, input_tokens, output_tokens, reasoning_tokens, total_tokens,
+			 cache_read_tokens, cache_creation_tokens, cost_micros,
 			 credits, duration_ms, errors, model_name, provider_name)
-			VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (hour_ts, user_id, model_id, provider_id, group_id, status) DO UPDATE SET
 				requests = usage_rollup_hourly.requests + excluded.requests,
 				input_tokens = usage_rollup_hourly.input_tokens + excluded.input_tokens,
 				output_tokens = usage_rollup_hourly.output_tokens + excluded.output_tokens,
 				reasoning_tokens = usage_rollup_hourly.reasoning_tokens + excluded.reasoning_tokens,
 				total_tokens = usage_rollup_hourly.total_tokens + excluded.total_tokens,
+				cache_read_tokens = usage_rollup_hourly.cache_read_tokens + excluded.cache_read_tokens,
+				cache_creation_tokens = usage_rollup_hourly.cache_creation_tokens + excluded.cache_creation_tokens,
+				cost_micros = usage_rollup_hourly.cost_micros + excluded.cost_micros,
 				credits = usage_rollup_hourly.credits + excluded.credits,
 				duration_ms = usage_rollup_hourly.duration_ms + excluded.duration_ms,
 				errors = usage_rollup_hourly.errors + excluded.errors,
@@ -129,6 +147,7 @@ func (s *Store) Write(ctx context.Context, record Record) error {
 				provider_name = CASE WHEN excluded.provider_name != '' THEN excluded.provider_name ELSE usage_rollup_hourly.provider_name END`,
 			hourTS, record.UserID, record.ModelID, record.ProviderID, record.GroupID, string(record.Status),
 			record.InputTokens, record.OutputTokens, record.ReasoningTokens, record.TotalTokens,
+			record.CacheReadTokens, record.CacheCreationTokens, record.CostMicros,
 			record.Credits, record.DurationMS, errors, record.ModelName, record.ProviderName)
 		if err != nil {
 			return fmt.Errorf("usage: write rollup: %w", err)
@@ -143,13 +162,16 @@ func (s *Store) Write(ctx context.Context, record Record) error {
 
 // Totals is the shape every aggregate comes back as.
 type Totals struct {
-	Requests        int64   `json:"requests"`
-	InputTokens     int64   `json:"input_tokens"`
-	OutputTokens    int64   `json:"output_tokens"`
-	ReasoningTokens int64   `json:"reasoning_tokens"`
-	TotalTokens     int64   `json:"total_tokens"`
-	Credits         float64 `json:"credits"`
-	Errors          int64   `json:"errors"`
+	Requests            int64   `json:"requests"`
+	InputTokens         int64   `json:"input_tokens"`
+	OutputTokens        int64   `json:"output_tokens"`
+	ReasoningTokens     int64   `json:"reasoning_tokens"`
+	CacheReadTokens     int64   `json:"cache_read_tokens"`
+	CacheCreationTokens int64   `json:"cache_creation_tokens"`
+	TotalTokens         int64   `json:"total_tokens"`
+	Credits             float64 `json:"credits"`
+	CostMicros          int64   `json:"cost_micros"`
+	Errors              int64   `json:"errors"`
 	// How many different accounts, and how many different models, the rows
 	// span. On a model's row the first is how widely it is used; on an
 	// account's row the second is how many models it moves between. Neither
@@ -186,8 +208,11 @@ const partialRecords = `user_id, model_id,
 		SUM(input_tokens) AS input_tokens,
 		SUM(output_tokens) AS output_tokens,
 		SUM(reasoning_tokens) AS reasoning_tokens,
+		SUM(cache_read_tokens) AS cache_read_tokens,
+		SUM(cache_creation_tokens) AS cache_creation_tokens,
 		SUM(total_tokens) AS total_tokens,
 		SUM(credits) AS credits,
+		SUM(cost_micros) AS cost_micros,
 		SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors,
 		SUM(duration_ms) AS duration_ms,
 		MAX(started_at) AS last_at,
@@ -201,8 +226,11 @@ const partialRollup = `user_id, model_id,
 		SUM(input_tokens) AS input_tokens,
 		SUM(output_tokens) AS output_tokens,
 		SUM(reasoning_tokens) AS reasoning_tokens,
+		SUM(cache_read_tokens) AS cache_read_tokens,
+		SUM(cache_creation_tokens) AS cache_creation_tokens,
 		SUM(total_tokens) AS total_tokens,
 		SUM(credits) AS credits,
+		SUM(cost_micros) AS cost_micros,
 		SUM(errors) AS errors,
 		SUM(duration_ms) AS duration_ms,
 		MAX(hour_ts) AS last_at,
@@ -220,8 +248,11 @@ const aggregates = `COALESCE(SUM(t.requests), 0),
 		COALESCE(SUM(t.input_tokens), 0),
 		COALESCE(SUM(t.output_tokens), 0),
 		COALESCE(SUM(t.reasoning_tokens), 0),
+		COALESCE(SUM(t.cache_read_tokens), 0),
+		COALESCE(SUM(t.cache_creation_tokens), 0),
 		COALESCE(SUM(t.total_tokens), 0),
 		COALESCE(SUM(t.credits), 0),
+		COALESCE(SUM(t.cost_micros), 0),
 		COALESCE(SUM(t.errors), 0),
 		COUNT(DISTINCT t.user_id),
 		COUNT(DISTINCT NULLIF(t.model_id, '')),
@@ -247,7 +278,8 @@ func folded(table, partial string, keys []string, where string) string {
 
 func (t *Totals) targets() []any {
 	return []any{&t.Requests, &t.InputTokens, &t.OutputTokens, &t.ReasoningTokens,
-		&t.TotalTokens, &t.Credits, &t.Errors, &t.Users, &t.Models, &t.DurationMS}
+		&t.CacheReadTokens, &t.CacheCreationTokens,
+		&t.TotalTokens, &t.Credits, &t.CostMicros, &t.Errors, &t.Users, &t.Models, &t.DurationMS}
 }
 
 // Filter narrows an aggregate or a listing. A zero value means "everything".
@@ -651,7 +683,9 @@ func (s *Store) page(ctx context.Context, filter Filter) ([]Record, error) {
 	query := `SELECT r.id, r.user_id, COALESCE(u.username, ''), COALESCE(u.nickname, ''), r.group_id,
 		r.provider_id, r.provider_name, r.model_id, r.model_name, r.model_ref,
 		r.conversation_id, r.message_id, r.request_id,
-		r.input_tokens, r.output_tokens, r.reasoning_tokens, r.total_tokens, r.credits, r.usage_estimated,
+		r.input_tokens, r.output_tokens, r.reasoning_tokens,
+		r.cache_read_tokens, r.cache_creation_tokens, r.cache_creation_5m_tokens, r.cache_creation_1h_tokens,
+		r.total_tokens, r.credits, r.cost_micros, r.billing_source, r.usage_estimated,
 		r.status, r.error_code, r.started_at, r.finished_at, r.duration_ms
 		FROM usage_records r
 		LEFT JOIN users u ON u.id = r.user_id` + joinedWhere +
@@ -670,7 +704,8 @@ func (s *Store) page(ctx context.Context, filter Filter) ([]Record, error) {
 			&record.ProviderID, &record.ProviderName, &record.ModelID, &record.ModelName, &record.ModelRef,
 			&record.ConversationID, &record.MessageID, &record.RequestID,
 			&record.InputTokens, &record.OutputTokens, &record.ReasoningTokens,
-			&record.TotalTokens, &record.Credits, &record.Estimated,
+			&record.CacheReadTokens, &record.CacheCreationTokens, &record.CacheCreation5mTokens, &record.CacheCreation1hTokens,
+			&record.TotalTokens, &record.Credits, &record.CostMicros, &record.BillingSource, &record.Estimated,
 			&record.Status, &record.ErrorCode, &record.StartedAt, &record.FinishedAt,
 			&record.DurationMS); err != nil {
 			return nil, fmt.Errorf("usage: list scan: %w", err)

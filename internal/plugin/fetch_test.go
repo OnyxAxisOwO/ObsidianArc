@@ -38,6 +38,10 @@ func TestRefuseFetchAddress(t *testing.T) {
 		// different host, so a zoned spelling of a refused address is refused too.
 		"[::%en0]:80",
 		"[fd00:ec2::254%en0]:80",
+		"[64:ff9b:1::a9fe:a9fe]:80",
+		"[::a9fe:a9fe]:80",
+		"[::ffff:0:169.254.169.254]:80",
+		"[2001::1]:80",
 	}
 	allowed := []string{
 		// A plugin's own services and the operator's network are reached by design.

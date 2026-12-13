@@ -59,13 +59,15 @@ type Handlers struct {
 	Challenge       turnstile.Gate
 	SignupChallenge turnstile.Gate
 	LoginChallenge  turnstile.Gate
+	signupLimit     *httpx.TokenBucketLimiter
 }
 
 func NewHandlers(service *Service, secret []byte) *Handlers {
 	return &Handlers{
-		service: service,
-		stamp:   newStamp(secret),
-		pending: newPendingStamp(secret),
+		service:     service,
+		stamp:       newStamp(secret),
+		pending:     newPendingStamp(secret),
+		signupLimit: httpx.NewTokenBucketLimiter(30.0/60.0, 30),
 	}
 }
 
@@ -352,6 +354,10 @@ func (h *Handlers) begin(
 		value.Verifier = token()
 		challenge = challengeFor(value.Verifier)
 	}
+	if provider.ID == "oidc" {
+		value.OIDCNonce = token()
+		creds.ExpectedNonce = value.OIDCNonce
+	}
 	value.Issuer = creds.identitySource(provider.ID)
 	cookie, err := h.stamp.issue(value)
 	if err != nil {
@@ -469,6 +475,9 @@ func (h *Handlers) callback(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, back, "state")
 		return
 	}
+	if provider.ID == "oidc" && value.OIDCNonce != "" {
+		creds.ExpectedNonce = value.OIDCNonce
+	}
 	identity, err := provider.Authenticate(r.Context(), h.Client,
 		creds, code, h.redirectURI(r, provider.ID), value.Verifier)
 	if err != nil {
@@ -543,16 +552,17 @@ func (h *Handlers) askForDetails(
 	w http.ResponseWriter, r *http.Request, identity Identity, next string, passedSignUp bool, back string,
 ) {
 	ticket, err := h.pending.issuePending(pending{
-		Issuer:   identity.Issuer,
-		Provider: identity.Provider,
-		Subject:  identity.Subject,
-		Login:    identity.Login,
-		Name:     identity.Name,
-		Email:    identity.Email,
-		Next:     safeNext(next),
-		SignUp:   passedSignUp,
-		Nonce:    token(),
-		Expiry:   time.Now().Add(pendingTTL).UnixMilli(),
+		Issuer:          identity.Issuer,
+		Provider:        identity.Provider,
+		Subject:         identity.Subject,
+		Login:           identity.Login,
+		Name:            identity.Name,
+		Email:           identity.Email,
+		EmailUnverified: identity.EmailUnverified,
+		Next:            safeNext(next),
+		SignUp:          passedSignUp,
+		Nonce:           token(),
+		Expiry:          time.Now().Add(pendingTTL).UnixMilli(),
 	})
 	if err != nil {
 		h.fail(w, r, back, "failed")
@@ -609,6 +619,12 @@ func (h *Handlers) pendingSignup(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (h *Handlers) completeSignup(w http.ResponseWriter, r *http.Request) error {
+	if h.signupLimit != nil {
+		if !h.signupLimit.Allow(h.address(r)) {
+			w.Header().Set("Retry-After", "2")
+			return httpx.TooManyRequests("too_many_attempts", "Too many attempts. Try again shortly.")
+		}
+	}
 	held, err := h.heldSignup(r)
 	if err != nil {
 		return err
@@ -640,12 +656,13 @@ func (h *Handlers) completeSignup(w http.ResponseWriter, r *http.Request) error 
 	}
 
 	account, err := h.service.Complete(r.Context(), Identity{
-		Issuer:   held.Issuer,
-		Provider: held.Provider,
-		Subject:  held.Subject,
-		Login:    held.Login,
-		Name:     held.Name,
-		Email:    held.Email,
+		Issuer:          held.Issuer,
+		Provider:        held.Provider,
+		Subject:         held.Subject,
+		Login:           held.Login,
+		Name:            held.Name,
+		Email:           held.Email,
+		EmailUnverified: held.EmailUnverified,
 	}, Details{
 		Username:      body.Username,
 		Password:      body.Password,
@@ -653,8 +670,13 @@ func (h *Handlers) completeSignup(w http.ResponseWriter, r *http.Request) error 
 		Email:         body.Email,
 		Invite:        body.Invite,
 		LegalAccepted: body.LegalAccepted,
+		TicketNonce:   held.Nonce,
+		TicketExpiry:  held.Expiry,
 	}, h.admission(held.SignUp), h.address(r), r.UserAgent())
 	if err != nil {
+		if errors.Is(err, ErrStaleSignup) {
+			return staleSignup()
+		}
 		// Set here for the same reason as on the sign-up form: the header belongs
 		// to the response, which completionError does not have.
 		var limited *auth.RateLimitError
@@ -662,17 +684,6 @@ func (h *Handlers) completeSignup(w http.ResponseWriter, r *http.Request) error 
 			w.Header().Set("Retry-After", strconv.Itoa(int(limited.RetryAfter.Seconds())+1))
 		}
 		return completionError(err)
-	}
-
-	// Spent by the completion that gets as far as a session, so the same ticket
-	// presented again opens nothing. It is spent here rather than before Complete,
-	// because a form refused for one field has to stay correctable.
-	spent, err := h.service.store.SpendState(r.Context(), nil, "signup:"+held.Nonce, held.Expiry)
-	if err != nil {
-		return httpx.Internal(err)
-	}
-	if !spent {
-		return staleSignup()
 	}
 
 	next := held.Next
@@ -1016,6 +1027,23 @@ func (h *Handlers) disconnect(w http.ResponseWriter, r *http.Request) error {
 	provider := ByID(r.PathValue("provider"))
 	if provider == nil {
 		return httpx.NotFound("No such sign-in provider.")
+	}
+
+	var body struct {
+		Password string `json:"password"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := httpx.DecodeJSON(w, r, &body, 4*1024); err != nil {
+			var he *httpx.Error
+			if !errors.As(err, &he) || he.Code != "invalid_json" {
+				return err
+			}
+		}
+	}
+	if session, ok := auth.SessionFrom(r.Context()); ok && session.ID != "" {
+		if err := h.service.auth.ConfirmNewSignIn(r.Context(), account.ID, body.Password, session.ID); err != nil {
+			return connectError(w, err)
+		}
 	}
 
 	switch err := h.service.Disconnect(r.Context(), account.ID, provider.ID); {

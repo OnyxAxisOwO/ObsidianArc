@@ -508,6 +508,9 @@ export async function runTurn(turn: TurnOptions, turnstile = ''): Promise<'done'
   // makes the switch a per-message choice rather than a hidden preference.
   webSearchOn.value = false;
 
+  // Snapshot before optimistic rewind/append so cancelling a burst challenge
+  // restores any truncated transcript messages cleanly.
+  const messageSnapshot = messages.value;
   // Optimistic local rewind, so the transcript reacts before the server
   // answers. The server does the same thing to the rows.
   if (turn.truncateFrom) {
@@ -642,21 +645,19 @@ export async function runTurn(turn: TurnOptions, turnstile = ''): Promise<'done'
       if (error instanceof ApiError &&
           (error.code === 'chat_challenge_required' || error.code === 'challenge_failed' ||
            error.code === 'challenge_unavailable')) {
-        // The server rejects before creating a turn. Remove the optimistic
-        // copy so solving or cancelling the challenge cannot duplicate text.
+        // The server rejects before creating a turn. Restore the pre-turn
+        // snapshot so solving or cancelling the challenge neither duplicates
+        // optimistic text nor loses truncated messages.
         if (watching()) {
-          const last = messages.value[messages.value.length - 1];
-          if ((turn.content || turn.attachmentIDs?.length) && last?.id.startsWith('local-')) {
-            messages.value = messages.value.slice(0, -1);
-          }
+          messages.value = messageSnapshot;
           chatChallenge.value = { ...turn, conversationID, options };
           chatChallengeError.value = error.code === 'chat_challenge_required' ? '' : error.message;
         }
       } else {
-        // The server commits the user's message before it sends `start`, so a
-        // dropped connection or an abort in between leaves the message on the
-        // server. Only a refusal answered with a status, before the stream
-        // opened, means the turn was never taken.
+        // If the server refused before `start` with an HTTP error, nothing was
+        // taken on a new conversation, so hand the draft back to the composer.
+        // A dropped connection (status === 0) may have already been committed
+        // on the server, so let the reload path confirm rather than duplicating.
         if (!accepted && error instanceof ApiError && error.status > 0) unsent = true;
         if (watching()) setFlash(failureText(error));
       }
@@ -947,7 +948,8 @@ export async function openConversation(id: string): Promise<void> {
   // rise, the scroll and the streamed block.
   if (activeID.value !== id || read !== openRead) return;
   // A read that failed must not leave the previous thread's rows under this
-  // conversation's name; the flash says what happened instead.
+  // conversation's name. Keep activeID pointed at this thread so clicking it
+  // again retries loading it.
   if (!loaded) messages.value = [];
   // The rise belongs to the conversation it introduces, so it starts when the
   // rows are on screen rather than while the read is still out.

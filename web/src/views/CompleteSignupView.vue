@@ -134,7 +134,7 @@ async function submit(): Promise<void> {
       error.value = t('passwordRequired');
       return;
     }
-    if (chosenPassword && chosenPassword.length < 8) {
+    if (chosenPassword && Array.from(chosenPassword).length < 8) {
       error.value = t('passwordTooShort');
       return;
     }

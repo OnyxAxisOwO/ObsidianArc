@@ -50,6 +50,13 @@ func (in *instance) enrol(as *session) (string, int64) {
 	if enable.Code != http.StatusOK {
 		in.t.Fatalf("enable: %d %s", enable.Code, enable.Body.String())
 	}
+	// Enabling two-step rotates the session cookie; adopt the new one just as a
+	// browser does, and verify the pre-enrolment cookie was replaced.
+	rotated := sessionFrom(in.t, enable)
+	if rotated.cookie.Value == as.cookie.Value {
+		in.t.Fatalf("enabling two-step did not rotate the session cookie")
+	}
+	as.cookie = rotated.cookie
 	codes := decode[struct {
 		RecoveryCodes []string `json:"recovery_codes"`
 	}](in.t, enable)

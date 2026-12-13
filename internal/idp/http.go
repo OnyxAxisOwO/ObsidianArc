@@ -12,6 +12,7 @@ import (
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/auth"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/httpx"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/id"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/secret"
 )
 
@@ -75,10 +76,10 @@ func (h *Handlers) discovery(w http.ResponseWriter, r *http.Request) {
 	// Public and unchanging, so it may be cached — unlike everything under
 	// /api, which the security headers mark no-store.
 	w.Header().Set("Cache-Control", "public, max-age=300")
-	// The issuer is built from the Host header when no public URL is set, so a
-	// shared cache has to key on Host or it serves one host's endpoints to
-	// another.
+	// The issuer is built from the Host header and proxy scheme when no public
+	// URL is set, so a shared cache has to vary on both.
 	w.Header().Add("Vary", "Host")
+	w.Header().Add("Vary", "X-Forwarded-Proto")
 	writeJSON(w, http.StatusOK, Discovery(h.issuer(r)))
 }
 
@@ -209,9 +210,19 @@ func (h *Handlers) decide(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.DecodeJSON(w, r, &body, 8*1024); err != nil {
 		return err
 	}
-	request, err := h.restore(r, body.Request)
+	request, held, err := h.restoreWithTicket(r, body.Request)
 	if err != nil {
 		return err
+	}
+	if held.ID == "" {
+		return httpx.BadRequestCode("consent_expired", "This authorisation request has expired. Start again from the application.")
+	}
+	spent, err := h.service.store.SpendConsentTicket(r.Context(), held.ID, held.Expiry)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	if !spent {
+		return httpx.BadRequestCode("request_stale", "That sign-in request is no longer valid. Start again from the application.")
 	}
 
 	if !body.Approve {
@@ -256,6 +267,11 @@ func (h *Handlers) withdraw(w http.ResponseWriter, r *http.Request) error {
 // narrowed — while somebody was reading the consent screen must not be let
 // through on the strength of a signature made before the change.
 func (h *Handlers) restore(r *http.Request, value string) (Request, error) {
+	req, _, err := h.restoreWithTicket(r, value)
+	return req, err
+}
+
+func (h *Handlers) restoreWithTicket(r *http.Request, value string) (Request, ticket, error) {
 	// A code the consent screen can translate. The English sentence is only
 	// the fallback for API clients: a Chinese reader must not see it.
 	stale := httpx.BadRequestCode("request_stale",
@@ -264,7 +280,7 @@ func (h *Handlers) restore(r *http.Request, value string) (Request, error) {
 	account := auth.MustUser(r.Context())
 	held, err := h.stamp.read(value)
 	if err != nil || held.UserID != account.ID {
-		return Request{}, stale
+		return Request{}, ticket{}, stale
 	}
 
 	app, err := h.service.store.AppByClientID(r.Context(), nil, held.ClientID)
@@ -272,16 +288,16 @@ func (h *Handlers) restore(r *http.Request, value string) (Request, error) {
 		// Only a missing application makes the request stale. A database that
 		// cannot be read is the server failing, and says so.
 		if errors.Is(err, ErrNotFound) {
-			return Request{}, stale
+			return Request{}, ticket{}, stale
 		}
-		return Request{}, httpx.Internal(err)
+		return Request{}, ticket{}, httpx.Internal(err)
 	}
 	if app.Disabled || !app.Allows(held.RedirectURI) {
-		return Request{}, stale
+		return Request{}, ticket{}, stale
 	}
 	scopes := ParseScopes(strings.Join(held.Scopes, " "))
 	if !Covers(app.Scopes, scopes) || !Covers(scopes, []string{ScopeOpenID}) {
-		return Request{}, stale
+		return Request{}, ticket{}, stale
 	}
 
 	return Request{
@@ -292,7 +308,7 @@ func (h *Handlers) restore(r *http.Request, value string) (Request, error) {
 		Nonce:           held.Nonce,
 		CodeChallenge:   held.Challenge,
 		ChallengeMethod: held.Method,
-	}, nil
+	}, held, nil
 }
 
 // --- the token endpoint --------------------------------------------------------
@@ -448,6 +464,7 @@ func newStamp(secret []byte) *stamp {
 }
 
 type ticket struct {
+	ID          string   `json:"j,omitempty"`
 	ClientID    string   `json:"c"`
 	RedirectURI string   `json:"r"`
 	Scopes      []string `json:"s"`
@@ -466,6 +483,7 @@ const ticketTTL = 10 * time.Minute
 
 func (s *stamp) issue(request Request, userID string) (string, error) {
 	body, err := json.Marshal(ticket{
+		ID:          id.New(),
 		ClientID:    request.App.ClientID,
 		RedirectURI: request.RedirectURI,
 		Scopes:      request.Scopes,

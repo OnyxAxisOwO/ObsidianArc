@@ -53,6 +53,17 @@ func (s *Store) Content(ctx context.Context, id string) (Content, error) {
 	return out, err
 }
 
+// ContentOwner returns the user_id recorded on the request_log row for id,
+// or "" if the entry was anonymous or does not exist.
+func (s *Store) ContentOwner(ctx context.Context, id string) (string, error) {
+	var userID string
+	err := s.db.QueryRow(ctx, `SELECT user_id FROM request_log WHERE id = ?`, id).Scan(&userID)
+	if database.IsNotFound(err) {
+		return "", nil
+	}
+	return userID, err
+}
+
 func (s *Store) PruneContents(ctx context.Context, days int) (int64, error) {
 	if days == 0 {
 		result, err := s.db.Exec(ctx, `DELETE FROM request_contents`)

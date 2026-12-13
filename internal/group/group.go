@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,6 +20,25 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/text"
 )
+
+// BillingMode controls how rolling quota windows and prepaid wallet balances
+// interact for members of a group.
+type BillingMode string
+
+const (
+	BillingQuotaOnly       BillingMode = "quota_only"
+	BillingWalletOnly      BillingMode = "wallet_only"
+	BillingQuotaThenWallet BillingMode = "quota_then_wallet"
+	BillingWalletThenQuota BillingMode = "wallet_then_quota"
+)
+
+func (m BillingMode) Valid() bool {
+	switch m {
+	case BillingQuotaOnly, BillingWalletOnly, BillingQuotaThenWallet, BillingWalletThenQuota:
+		return true
+	}
+	return false
+}
 
 type Group struct {
 	ID          string `json:"id"`
@@ -45,19 +65,24 @@ type Group struct {
 	// endpoint their own screens already reach, and is checked there.
 	AllowTerminal bool `json:"allow_terminal"`
 	// Whether members of this group see their group expiry date in the usage panel.
-	ShowExpiry bool  `json:"show_expiry"`
-	SortOrder  int   `json:"sort_order"`
-	CreatedAt  int64 `json:"created_at"`
-	UpdatedAt  int64 `json:"updated_at"`
+	ShowExpiry bool `json:"show_expiry"`
+	// How this group combines rolling subscription quotas and prepaid wallet funds.
+	BillingMode BillingMode `json:"billing_mode"`
+	// Multiplier applied on top of model pricing for members of this group (1.0 = standard).
+	BillingMultiplier float64 `json:"billing_multiplier"`
+	SortOrder         int     `json:"sort_order"`
+	CreatedAt         int64   `json:"created_at"`
+	UpdatedAt         int64   `json:"updated_at"`
 }
 
 var (
-	ErrNotFound      = errors.New("group: not found")
-	ErrNameTaken     = errors.New("group: a group with that name already exists")
-	ErrInvalidName   = fmt.Errorf("group: name must be 1-%d characters", MaxNameChars)
-	ErrDeleteLast    = errors.New("group: the last group cannot be deleted")
-	ErrDeleteDefault = errors.New("group: the default group cannot be deleted; make another group the default first")
-	ErrUnsetDefault  = errors.New("group: the default group cannot be cleared; make another group the default instead")
+	ErrNotFound           = errors.New("group: not found")
+	ErrNameTaken          = errors.New("group: a group with that name already exists")
+	ErrInvalidName        = fmt.Errorf("group: name must be 1-%d characters", MaxNameChars)
+	ErrDeleteLast         = errors.New("group: the last group cannot be deleted")
+	ErrDeleteDefault      = errors.New("group: the default group cannot be deleted; make another group the default first")
+	ErrUnsetDefault       = errors.New("group: the default group cannot be cleared; make another group the default instead")
+	ErrInvalidBillingMode = errors.New("group: unknown billing mode")
 )
 
 const (
@@ -66,7 +91,8 @@ const (
 )
 
 const columns = `id, name, description, is_default, allow_all_models, api_access,
-	allow_stats, allow_delete_conversations, allow_terminal, show_expiry, sort_order, created_at, updated_at`
+	allow_stats, allow_delete_conversations, allow_terminal, show_expiry,
+	billing_mode, billing_multiplier, sort_order, created_at, updated_at`
 
 type Store struct{ db *database.DB }
 
@@ -90,6 +116,8 @@ type CreateInput struct {
 	AllowDeleteConversations bool
 	AllowTerminal            bool
 	ShowExpiry               bool
+	BillingMode              BillingMode
+	BillingMultiplier        float64
 	SortOrder                int
 }
 
@@ -118,6 +146,19 @@ func (s *Store) Create(ctx context.Context, q database.Queryer, in CreateInput) 
 		return Group{}, err
 	}
 
+	billingMode := in.BillingMode
+	if billingMode == "" {
+		billingMode = BillingQuotaThenWallet
+	}
+	if !billingMode.Valid() {
+		return Group{}, ErrInvalidBillingMode
+	}
+	billingMult := in.BillingMultiplier
+	if billingMult == 0 {
+		billingMult = 1
+	}
+	billingMult = clampBillingMultiplier(billingMult)
+
 	now := time.Now().UnixMilli()
 	record := Group{
 		ID:             id.New(),
@@ -131,16 +172,18 @@ func (s *Store) Create(ctx context.Context, q database.Queryer, in CreateInput) 
 		AllowDeleteConversations: in.AllowDeleteConversations,
 		AllowTerminal:            in.AllowTerminal,
 		ShowExpiry:               in.ShowExpiry,
+		BillingMode:              billingMode,
+		BillingMultiplier:        billingMult,
 
 		SortOrder: in.SortOrder,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
 
-	_, err = q.Exec(ctx, `INSERT INTO user_groups (`+columns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = q.Exec(ctx, `INSERT INTO user_groups (`+columns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID, record.Name, record.Description, record.IsDefault, record.AllowAllModels,
 		record.APIAccess, record.AllowStats, record.AllowDeleteConversations, record.AllowTerminal, record.ShowExpiry,
-		record.SortOrder, record.CreatedAt, record.UpdatedAt)
+		record.BillingMode, record.BillingMultiplier, record.SortOrder, record.CreatedAt, record.UpdatedAt)
 	if err != nil {
 		if database.IsUnique(err) {
 			return Group{}, ErrNameTaken
@@ -220,6 +263,8 @@ type Update struct {
 	AllowDeleteConversations *bool
 	AllowTerminal            *bool
 	ShowExpiry               *bool
+	BillingMode              *BillingMode
+	BillingMultiplier        *float64
 	SortOrder                *int
 }
 
@@ -288,6 +333,21 @@ func (s *Store) Update(ctx context.Context, q database.Queryer, groupID string, 
 	if in.ShowExpiry != nil {
 		sets = append(sets, "show_expiry = ?")
 		args = append(args, *in.ShowExpiry)
+	}
+	if in.BillingMode != nil {
+		mode := *in.BillingMode
+		if mode == "" {
+			mode = BillingQuotaThenWallet
+		}
+		if !mode.Valid() {
+			return Group{}, ErrInvalidBillingMode
+		}
+		sets = append(sets, "billing_mode = ?")
+		args = append(args, mode)
+	}
+	if in.BillingMultiplier != nil {
+		sets = append(sets, "billing_multiplier = ?")
+		args = append(args, clampBillingMultiplier(*in.BillingMultiplier))
 	}
 	if in.SortOrder != nil {
 		sets = append(sets, "sort_order = ?")
@@ -372,14 +432,31 @@ func scan(row rowScanner) (Group, error) {
 	var record Group
 	err := row.Scan(&record.ID, &record.Name, &record.Description, &record.IsDefault,
 		&record.AllowAllModels, &record.APIAccess, &record.AllowStats,
-		&record.AllowDeleteConversations, &record.AllowTerminal, &record.ShowExpiry, &record.SortOrder, &record.CreatedAt, &record.UpdatedAt)
+		&record.AllowDeleteConversations, &record.AllowTerminal, &record.ShowExpiry,
+		&record.BillingMode, &record.BillingMultiplier, &record.SortOrder, &record.CreatedAt, &record.UpdatedAt)
 	if err != nil {
 		if database.IsNotFound(err) {
 			return Group{}, ErrNotFound
 		}
 		return Group{}, fmt.Errorf("group: scan: %w", err)
 	}
+	if record.BillingMode == "" {
+		record.BillingMode = BillingQuotaThenWallet
+	}
+	if record.BillingMultiplier <= 0 {
+		record.BillingMultiplier = 1
+	}
 	return record, nil
+}
+
+func clampBillingMultiplier(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 1
+	}
+	if v > 1000 {
+		return 1000
+	}
+	return v
 }
 
 func checkName(value string) (string, error) {

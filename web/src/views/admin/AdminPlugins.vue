@@ -18,6 +18,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useEventListener } from '@vueuse/core';
 import { adminApi, type AdminPlugin, type PluginChange, type PluginPreview, type PluginText } from '@/admin/api';
+import { ApiError } from '@/api/client';
 import OaBadge from '@/components/OaBadge.vue';
 import OaGroup from '@/components/OaGroup.vue';
 import OaPanel from '@/components/OaPanel.vue';
@@ -459,17 +460,24 @@ async function enable(plugin: AdminPlugin): Promise<void> {
   try {
     await applied(await adminApi.enablePlugin(plugin.name));
   } catch (failure) {
+    // When security.two_factor_plugin_manage is on, the server rejects an
+    // unauthenticated enable before mutating state; open the code panel so the
+    // administrator can confirm without blocking instances with the policy off.
+    if (failure instanceof ApiError && (failure.code === 'two_factor_code_required' || failure.code === 'two_factor_required')) {
+      openConfirm(plugin, 'enable');
+      return;
+    }
     error.value = message(failure);
   }
 }
 
-// --- disable and uninstall ---------------------------------------------------
+// --- enable, disable and uninstall -------------------------------------------
 
-const confirming = ref<{ plugin: AdminPlugin; action: 'disable' | 'uninstall' } | null>(null);
+const confirming = ref<{ plugin: AdminPlugin; action: 'enable' | 'disable' | 'uninstall' } | null>(null);
 const code = ref('');
 const purge = ref(false);
 
-function openConfirm(plugin: AdminPlugin, action: 'disable' | 'uninstall'): void {
+function openConfirm(plugin: AdminPlugin, action: 'enable' | 'disable' | 'uninstall'): void {
   closePanels();
   code.value = '';
   purge.value = false;
@@ -481,6 +489,7 @@ const confirmTitle = computed(() => {
   const current = confirming.value;
   if (!current) return '';
   const name = title(current.plugin);
+  if (current.action === 'enable') return `${t('pluginEnable')} — ${name}`;
   if (current.action === 'disable') return t('pluginDisableTitle', { name });
   return current.plugin.kind === 'package' ? t('pluginRemoveTitle', { name }) : t('pluginUninstallTitle', { name });
 });
@@ -491,9 +500,11 @@ async function confirm(): Promise<void> {
   busy.value = true;
   panelError.value = '';
   try {
-    const change = current.action === 'disable'
-      ? await adminApi.disablePlugin(current.plugin.name, code.value.trim())
-      : await adminApi.uninstallPlugin(current.plugin.name, purge.value, code.value.trim());
+    const change = current.action === 'enable'
+      ? await adminApi.enablePlugin(current.plugin.name, code.value.trim())
+      : current.action === 'disable'
+        ? await adminApi.disablePlugin(current.plugin.name, code.value.trim())
+        : await adminApi.uninstallPlugin(current.plugin.name, purge.value, code.value.trim());
     await applied(change);
     confirming.value = null;
   } catch (failure) {
@@ -788,8 +799,8 @@ onMounted(load);
   <OaPanel
     v-if="confirming"
     :title="confirmTitle"
-    :confirmable="confirming.action === 'disable' && (!needCode || hasTwoFactor)"
-    :confirm-label="t('pluginDisable')"
+    :confirmable="(confirming.action === 'enable' || confirming.action === 'disable') && (!needCode || hasTwoFactor)"
+    :confirm-label="confirming.action === 'enable' ? t('pluginEnable') : t('pluginDisable')"
     :destructive-label="confirming.action === 'uninstall' && (!needCode || hasTwoFactor)
       ? (confirming.plugin.kind === 'package' ? t('pluginRemove') : t('pluginUninstall'))
       : undefined"
@@ -805,7 +816,7 @@ onMounted(load);
     @confirm="confirm"
     @destructive="confirm"
   >
-    <p class="oa-field-hint">{{ confirming.action === 'disable' ? t('pluginDisableHint') : (confirming.plugin.kind === 'package' ? t('pluginRemoveHint') : t('pluginUninstallHint')) }}</p>
+    <p class="oa-field-hint">{{ confirming.action === 'enable' ? t('pluginTwoFactorHint') : confirming.action === 'disable' ? t('pluginDisableHint') : (confirming.plugin.kind === 'package' ? t('pluginRemoveHint') : t('pluginUninstallHint')) }}</p>
     <OaSwitchField
       v-if="confirming.action === 'uninstall' && canPurge"
       v-model="purge"

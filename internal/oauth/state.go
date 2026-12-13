@@ -51,6 +51,8 @@ type state struct {
 	Nonce string `json:"n"`
 	// PKCE, where the provider supports it.
 	Verifier string `json:"v,omitempty"`
+	// OIDC nonce sent on /authorize and checked against id_token.nonce on return.
+	OIDCNonce string `json:"on,omitempty"`
 	// Set only by connect, once the account has proved itself, so the callback
 	// links the connection to that account rather than opening a session.
 	UserID string `json:"u,omitempty"`
@@ -91,8 +93,9 @@ type pending struct {
 	// form it leads to is never kept here: it would then be signed by this
 	// server, which is the one thing that must not happen to an unproven
 	// address.
-	Email string `json:"e"`
-	Next  string `json:"r,omitempty"`
+	Email           string `json:"e"`
+	EmailUnverified bool   `json:"eu,omitempty"`
+	Next            string `json:"r,omitempty"`
 	// Carried from the state that started the sign-in. The form is where the
 	// account is opened, and it has no state cookie of its own to ask.
 	SignUp bool `json:"g,omitempty"`

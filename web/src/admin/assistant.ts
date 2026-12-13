@@ -243,16 +243,28 @@ export function createAssistantSession() {
     else await drive();
   }
 
+  const SENSITIVE_READ_RE = /^(?:user\s+(?:transcript|chats|show|sessions|keys)|log\s+content|audit\s+(?:show|list)|feedback\s+show|backup|setting\s+get|settings)/i;
+
+  function canAutoRun(action: AssistantAction): boolean {
+    if (mode.value === 'full') return true;
+    if (mode.value === 'assist' && action.readOnly) {
+      return !SENSITIVE_READ_RE.test(action.line.trim());
+    }
+    return false;
+  }
+
   async function drive(): Promise<void> {
     const action = pending.value[0];
-    if (!busy.value && action && !action.output && (mode.value === 'full' || (mode.value === 'assist' && action.readOnly))) {
+    if (!busy.value && action && !action.output && canAutoRun(action)) {
       await decide(action, true);
     }
   }
 
   function setMode(next: WorkMode): void {
     mode.value = next;
-    void drive();
+    // Never auto-execute already-pending mutating commands just because the
+    // operator flipped the mode switcher; only auto-drive safe read-only ones.
+    if (next === 'assist') void drive();
   }
 
   function pause(): void {

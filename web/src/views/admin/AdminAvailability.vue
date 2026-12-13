@@ -211,6 +211,7 @@ const categories: WorkbenchGroup[] = [
 
 onMounted(load);
 onBeforeUnmount(() => {
+  stopProbe();
   window.clearTimeout(saveLabelTimer);
   window.clearTimeout(flashSuccessTimer);
 });

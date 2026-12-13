@@ -254,6 +254,58 @@ func init() {
 			})
 		},
 	})
+
+	registerCommand(Command{
+		Name:       "credit wallet",
+		Group:      "credit",
+		Summary:    Text{EN: "Show your prepaid wallet balance and recent ledger", ZH: "显示你的预付费钱包余额与最近流水"},
+		Usage:      "credit wallet [--limit N]",
+		Flags:      []Flag{{Name: "--limit", Hint: Text{EN: "number of ledger rows, default 20", ZH: "流水条数，默认 20"}, Value: "N", Default: "20"}},
+		Examples:   []string{"credit wallet", "credit wallet --limit 50 --json"},
+		SeeAlso:    []string{"credit show", "credit history"},
+		Permission: Anyone,
+		Endpoints:  []string{"GET /api/wallet", "GET /api/wallet/ledger"},
+		Run: func(_ context.Context, rt *Runtime) error {
+			balData, _, err := rt.Call(http.MethodGet, "/api/wallet", nil)
+			if err != nil {
+				return err
+			}
+			w := asMap(asMap(balData)["wallet"])
+			if err := rt.Fields([][2]string{
+				{"balance", fmt.Sprintf("%.6f", asNum(w["balance"]))},
+				{"available", fmt.Sprintf("%.6f", asNum(w["available"]))},
+				{"reserved_micros", formatNumber(asNum(w["reserved_micros"]))},
+				{"total_recharged_micros", formatNumber(asNum(w["total_recharged"]))},
+				{"total_spent_micros", formatNumber(asNum(w["total_spent"]))},
+			}); err != nil {
+				return err
+			}
+			if rt.effectiveJSON() {
+				return nil
+			}
+			q := url.Values{}
+			q.Set("limit", strconv.Itoa(rt.IntOr("limit", 20)))
+			ledgerData, _, err := rt.Call(http.MethodGet, "/api/wallet/ledger?"+q.Encode(), nil)
+			if err != nil {
+				return err
+			}
+			var rows [][]string
+			for _, raw := range asSlice(asMap(ledgerData)["entries"]) {
+				e := asMap(raw)
+				rows = append(rows, []string{
+					formatMS(e["created_at"]),
+					asStr(e["kind"]),
+					fmt.Sprintf("%+.6f", asNum(e["delta"])),
+					fmt.Sprintf("%.6f", asNum(e["balance"])),
+					asStr(e["note"]),
+				})
+			}
+			fmt.Fprintln(rt.Out)
+			RenderTable(rt.Out, rt.Session.Width, rt.Session.Colour,
+				[]string{"time", "kind", "delta", "balance", "note"}, rows)
+			return nil
+		},
+	})
 }
 
 // windowRatio is web/src/api/usage.ts's windowPressure, ported: the tightest

@@ -14,6 +14,7 @@ import OaPanel from '@/components/OaPanel.vue';
 import { t } from '@/composables/useI18n';
 import { usePanelExit } from '@/composables/usePanelExit';
 import { formatUptime } from '@/lib/format';
+import { pluginDisclosures } from '@/plugins/registry';
 import { siteInfo, isAdmin } from '@/stores/session';
 
 const PRODUCT = 'Obsidian Arc';
@@ -52,6 +53,7 @@ const showSoftwareInfo = computed(() => {
   if (isAdmin.value) return true;
   return siteInfo.value.about?.show_software_info !== false;
 });
+const disclosures = computed(() => pluginDisclosures());
 
 onMounted(() => {
   if (!showSoftwareInfo.value) {
@@ -136,6 +138,17 @@ onMounted(() => {
         <div class="oa-about-fact">
           <span class="oa-about-fact-label">{{ t('aboutLicense') }}</span>
           <span class="oa-about-fact-value">MIT</span>
+        </div>
+        <div v-for="(item, idx) in disclosures" :key="`${idx}:${item.text}`" class="oa-about-fact">
+          <span class="oa-about-fact-label">{{ item.label ?? '' }}</span>
+          <a
+            v-if="item.href"
+            class="oa-about-fact-value oa-about-link"
+            :href="item.href"
+            :target="/^https?:/i.test(item.href) ? '_blank' : undefined"
+            :rel="/^https?:/i.test(item.href) ? 'noopener noreferrer' : undefined"
+          >{{ item.text }}</a>
+          <span v-else class="oa-about-fact-value">{{ item.text }}</span>
         </div>
       </div>
 

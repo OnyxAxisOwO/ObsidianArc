@@ -36,7 +36,7 @@ import { t, type StringKey } from '@/composables/useI18n';
 import { formatBytes } from '@/lib/format';
 import AdminFailure from './AdminFailure.vue';
 import { useAdminView } from './adminView';
-import { refreshSite, site } from '@/stores/session';
+import { isSuperAdmin, refreshSite, site } from '@/stores/session';
 import { failureText } from './shared';
 import { FEEDBACK_FLASH_MS } from '@/lib/flash';
 
@@ -306,7 +306,7 @@ function collect(): Record<string, string> {
     'landing.trial_enabled': String(form.value.trialEnabled),
     'landing.trial_turns': String(form.value.trialTurns ?? TRIAL_TURNS_DEFAULT),
     'landing.trial_model': form.value.trialModel,
-    'quota.admins_bypass': String(form.value.adminBypass),
+    ...(isSuperAdmin.value ? { 'quota.admins_bypass': String(form.value.adminBypass) } : {}),
     'quota.max_concurrent': String(form.value.maxConcurrent ?? 4),
     'quota.usage_display': form.value.usageDisplay,
     'chat.default_system_prompt': form.value.systemPrompt.trim(),
@@ -996,6 +996,7 @@ onMounted(load);
       </AdminControlCard>
       <AdminControlCard id="secLimits" v-show="visible('secLimits')" :title="t('secLimits')" :icon="IconSliders">
         <OaSwitchField
+          v-if="isSuperAdmin"
           v-model="form.adminBypass"
           :label="t('adminsIgnoreLimits')"
           :hint="t('adminsIgnoreLimitsHint')"

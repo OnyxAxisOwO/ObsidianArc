@@ -106,6 +106,7 @@ var superAdminSettings = map[string]bool{
 	settings.OAuthGitHubSecret:     true,
 	settings.OAuthGoogleID:         true,
 	settings.OAuthGoogleSecret:     true,
+	settings.AdminsBypassQuota:     true,
 }
 
 func corePermission(key string) string {

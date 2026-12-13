@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/auth"
@@ -14,6 +15,7 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/httpx"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/notify"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
 )
 
 func (h *Handlers) bonusBars(w http.ResponseWriter, r *http.Request) error {
@@ -74,12 +76,16 @@ func (h *Handlers) createBonusBar(w http.ResponseWriter, r *http.Request) error 
 }
 
 func (h *Handlers) updateBonusBar(w http.ResponseWriter, r *http.Request) error {
+	barID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
 	var body bonusBarBody
 	if err := httpx.DecodeJSON(w, r, &body, 16*1024); err != nil {
 		return err
 	}
 	bar := body.bar()
-	bar.ID = r.PathValue("id")
+	bar.ID = barID
 	// The instance lock comes before the bar's row. A check-in save holds only
 	// the instance lock while it checks the bar it names, so a switch-off that
 	// took just the row could land between that check and the save's commit.
@@ -90,7 +96,7 @@ func (h *Handlers) updateBonusBar(w http.ResponseWriter, r *http.Request) error 
 	// and then write the whole row would otherwise let the later write put back
 	// the switch the earlier one turned off.
 	var updated bonus.Bar
-	err := h.db.Tx(r.Context(), func(tx *database.Tx) error {
+	err = h.db.Tx(r.Context(), func(tx *database.Tx) error {
 		if err := settings.Lock(r.Context(), tx); err != nil {
 			return httpx.Internal(err)
 		}
@@ -139,6 +145,10 @@ func (h *Handlers) updateBonusBar(w http.ResponseWriter, r *http.Request) error 
 
 // adjustBonusPool tops a shared pool up, takes from it, or sets what is left.
 func (h *Handlers) adjustBonusPool(w http.ResponseWriter, r *http.Request) error {
+	barID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
 	var body struct {
 		// "add" (the default) or "set".
 		Op     string   `json:"op"`
@@ -150,7 +160,7 @@ func (h *Handlers) adjustBonusPool(w http.ResponseWriter, r *http.Request) error
 	if body.Amount == nil || (body.Op != "" && body.Op != "add" && body.Op != "set") {
 		return httpx.BadRequestCode("bonus_adjust_invalid", "Say how much, and whether to add it or set what is left to it.")
 	}
-	pool, err := h.Bonus.AdjustPool(r.Context(), r.PathValue("id"), body.Op == "set", *body.Amount)
+	pool, err := h.Bonus.AdjustPool(r.Context(), barID, body.Op == "set", *body.Amount)
 	if err != nil {
 		return bonus.TranslateError(err)
 	}
@@ -158,12 +168,15 @@ func (h *Handlers) adjustBonusPool(w http.ResponseWriter, r *http.Request) error
 }
 
 func (h *Handlers) deleteBonusBar(w http.ResponseWriter, r *http.Request) error {
-	barID := r.PathValue("id")
+	barID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
 	// The check and the delete share one transaction under the instance lock,
 	// so a check-in save that names this bar either commits before the check,
 	// and the refusal sees it, or waits until the bar is gone and is refused by
 	// its own check.
-	err := h.db.Tx(r.Context(), func(tx *database.Tx) error {
+	err = h.db.Tx(r.Context(), func(tx *database.Tx) error {
 		if err := settings.Lock(r.Context(), tx); err != nil {
 			return httpx.Internal(err)
 		}
@@ -231,7 +244,10 @@ func (h *Handlers) grantBonus(w http.ResponseWriter, r *http.Request) error {
 	if body.Days < 0 {
 		return httpx.BadRequestCode("days_negative", "Days cannot be negative.")
 	}
-	barID := r.PathValue("id")
+	barID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
 	bar, err := h.Bonus.Bar(r.Context(), nil, barID)
 	if err != nil {
 		return bonus.TranslateError(err)
@@ -253,8 +269,56 @@ func (h *Handlers) grantBonus(w http.ResponseWriter, r *http.Request) error {
 		return httpx.BadRequestCode("bonus_target_required", "Say who it goes to: everyone, one group, or named accounts.")
 	}
 	actor := auth.MustUser(r.Context())
+	if !actor.IsSuperAdmin() {
+		for _, uid := range body.UserIDs {
+			uid = strings.TrimSpace(uid)
+			if uid == "" {
+				continue
+			}
+			target, err := h.users.ByID(r.Context(), nil, uid)
+			if err != nil {
+				if errors.Is(err, user.ErrNotFound) {
+					continue
+				}
+				return httpx.Internal(err)
+			}
+			if target.IsAdmin() && !actor.CanManageAdmin(target) {
+				return permissionDenied()
+			}
+		}
+		for _, uname := range body.Usernames {
+			uname = strings.TrimSpace(uname)
+			if uname == "" {
+				continue
+			}
+			var uid string
+			err := h.db.QueryRow(r.Context(), `SELECT id FROM users WHERE username_lower = ?`, strings.ToLower(uname)).Scan(&uid)
+			if err != nil {
+				if database.IsNotFound(err) {
+					continue
+				}
+				return httpx.Internal(err)
+			}
+			target, err := h.users.ByID(r.Context(), nil, uid)
+			if err != nil {
+				if errors.Is(err, user.ErrNotFound) {
+					continue
+				}
+				return httpx.Internal(err)
+			}
+			if target.IsAdmin() && !actor.CanManageAdmin(target) {
+				return permissionDenied()
+			}
+		}
+	}
 	result, err := h.Bonus.Grant(r.Context(), barID,
-		bonus.Target{All: body.All, GroupID: body.GroupID, UserIDs: body.UserIDs, Usernames: body.Usernames},
+		bonus.Target{
+			All:           body.All,
+			GroupID:       body.GroupID,
+			UserIDs:       body.UserIDs,
+			Usernames:     body.Usernames,
+			ExcludeAdmins: !actor.IsSuperAdmin(),
+		},
 		body.Amount, expires, "admin", body.Note, actor.ID)
 	if err != nil {
 		return bonus.TranslateError(err)
@@ -278,9 +342,13 @@ func (h *Handlers) grantBonus(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (h *Handlers) bonusGrants(w http.ResponseWriter, r *http.Request) error {
+	barID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
 	limit := intParam(r.URL.Query().Get("limit"), 0)
 	offset := intParam(r.URL.Query().Get("offset"), 0)
-	rows, total, err := h.Bonus.GrantsInBar(r.Context(), r.PathValue("id"), limit, offset)
+	rows, total, err := h.Bonus.GrantsInBar(r.Context(), barID, limit, offset)
 	if err != nil {
 		return httpx.Internal(err)
 	}
@@ -288,7 +356,10 @@ func (h *Handlers) bonusGrants(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (h *Handlers) revokeBonusGrant(w http.ResponseWriter, r *http.Request) error {
-	grantID := r.PathValue("id")
+	grantID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
 	// The usage grant takes money away from the grant's owner, so the owner
 	// decides whether it may: the rule every other delegated action on an
 	// account answers to, not the grant alone.

@@ -171,7 +171,8 @@ onMounted(load);
             tabindex="0"
             :aria-expanded="expanded.has(model.id)"
             @click="toggle(model.id)"
-            @keydown.enter.space.prevent="toggle(model.id)"
+            @keydown.enter.prevent="toggle(model.id)"
+            @keydown.space.prevent="toggle(model.id)"
           >
             <div class="oa-uptime-row-main">
               <span class="oa-uptime-status-dot" :class="model.state" />

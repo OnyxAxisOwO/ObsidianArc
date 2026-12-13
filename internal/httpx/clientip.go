@@ -213,13 +213,18 @@ func ClientIP(r *http.Request, trust ProxyTrust) string {
 // only from a peer the operator has said is a proxy of theirs.
 func ClientScheme(r *http.Request, trust ProxyTrust) string {
 	if trust.Enabled() && trust.trusts(peerAddr(r)) {
-		// Leftmost, unlike the address: each hop prepends the scheme it was
-		// reached with, so the first entry is the browser's.
-		forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-		if comma := strings.Index(forwarded, ","); comma >= 0 {
-			forwarded = strings.TrimSpace(forwarded[:comma])
+		// Rightmost, matching X-Forwarded-For: standard reverse proxies append
+		// the scheme they observed on the right, whereas a client can supply a
+		// spoofed leftmost entry to poison OIDC discovery or redirects.
+		var last string
+		for _, header := range r.Header.Values("X-Forwarded-Proto") {
+			for _, part := range strings.Split(header, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					last = trimmed
+				}
+			}
 		}
-		switch strings.ToLower(forwarded) {
+		switch strings.ToLower(last) {
 		case "https":
 			return "https"
 		case "http":

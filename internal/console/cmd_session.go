@@ -259,11 +259,19 @@ func init() {
 			count := rt.IntOr("count", 0)
 
 			// A watch nobody stops would hold its session for as long as the
-			// connection lived. The transport cancels ctx when the client goes
-			// away; this bounds the client that stays and forgets.
+			// connection lived. Ordinary accounts get tighter bounds than
+			// administrators so long-lived SSE streams cannot tie up workers.
 			limit := rt.DurationOr("for", defaultWatchFor)
 			if limit > maxWatchFor {
 				limit = maxWatchFor
+			}
+			if !rt.Session.Actor.IsAdmin() {
+				if interval < 5*time.Second {
+					interval = 5 * time.Second
+				}
+				if limit > 15*time.Minute {
+					limit = 15 * time.Minute
+				}
 			}
 			ctx, stop := context.WithTimeout(ctx, limit)
 			defer stop()
@@ -317,7 +325,13 @@ func init() {
 				}
 
 				rt.flushOut()
-				result := rt.console.runTokens(ctx, rt.Session, rt.Out, sub, time.Now())
+				tickSession := rt.Session
+				if i > 0 && !writes {
+					cp := *rt.Session
+					cp.quietAudit = true
+					tickSession = &cp
+				}
+				result := rt.console.runTokens(ctx, tickSession, rt.Out, sub, time.Now())
 				rt.flushOut()
 				if result.Exit {
 					return errExit

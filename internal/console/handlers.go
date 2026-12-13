@@ -4,10 +4,19 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/auth"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/httpx"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
+)
+
+const (
+	// Web console SSE exec concurrency bounds so an ordinary account cannot open
+	// dozens of 24-hour watch streams to exhaust server workers or DB locks.
+	maxWebExecPerAccount = 4
+	maxWebExecTotal      = 32
+	maxWebExecNonAdmin   = 24
 )
 
 // Handlers is the HTTP transport for the web terminal: spec, exec and
@@ -36,9 +45,55 @@ type Handlers struct {
 	// the request began with, which is what a test that is not about revocation
 	// wants.
 	Reauthorize func(ctx context.Context, r *http.Request) (user.User, error)
+
+	execMu       sync.Mutex
+	execByUser   map[string]int
+	execTotal    int
+	execNonAdmin int
 }
 
-func NewHandlers(c *Console) *Handlers { return &Handlers{console: c} }
+func NewHandlers(c *Console) *Handlers {
+	return &Handlers{console: c, execByUser: map[string]int{}}
+}
+
+func (h *Handlers) acquireExecSlot(actor user.User) (func(), bool) {
+	h.execMu.Lock()
+	defer h.execMu.Unlock()
+	if h.execByUser == nil {
+		h.execByUser = map[string]int{}
+	}
+	if h.execByUser[actor.ID] >= maxWebExecPerAccount {
+		return nil, false
+	}
+	if h.execTotal >= maxWebExecTotal {
+		return nil, false
+	}
+	if !actor.IsAdmin() && h.execNonAdmin >= maxWebExecNonAdmin {
+		return nil, false
+	}
+	h.execByUser[actor.ID]++
+	h.execTotal++
+	isAdmin := actor.IsAdmin()
+	if !isAdmin {
+		h.execNonAdmin++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			h.execMu.Lock()
+			defer h.execMu.Unlock()
+			h.execTotal--
+			if !isAdmin {
+				h.execNonAdmin--
+			}
+			if n := h.execByUser[actor.ID] - 1; n <= 0 {
+				delete(h.execByUser, actor.ID)
+			} else {
+				h.execByUser[actor.ID] = n
+			}
+		})
+	}, true
+}
 
 // Routes mounts the console's three endpoints with the same
 // mux.Handle("METHOD /path", ...) spelling admin.Handlers.Routes uses, so a
@@ -144,6 +199,12 @@ func (h *Handlers) exec(w http.ResponseWriter, r *http.Request) error {
 	if strings.TrimSpace(body.Line) == "" {
 		return httpx.BadRequest("A command is required.")
 	}
+	release, ok := h.acquireExecSlot(actor)
+	if !ok {
+		w.Header().Set("Retry-After", "5")
+		return httpx.TooManyRequests("console_busy", "Too many console commands are running at once. Wait for one to finish.")
+	}
+	defer release()
 
 	s := &Session{
 		Actor:     actor,

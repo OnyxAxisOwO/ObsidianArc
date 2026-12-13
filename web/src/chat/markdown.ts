@@ -80,7 +80,7 @@ function mathSource(latex: string, display: boolean): HTMLElement {
 }
 
 const ESCAPABLE = '\\`*_{}[]()#+-.!~>|$';
-const FENCE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)[ \t]*$/;
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*([^`\s]*)(?:[ \t]+[^\n]*)?[ \t]*$/;
 const MATH_BLOCK_FENCE = /^ {0,3}(?:\$\$|\\\[)[ \t]*$/;
 const MATH_BLOCK_CLOSE = /^ {0,3}(?:\$\$|\\\])[ \t]*$/;
 const MATH_SINGLE_RE = /^ {0,3}(?:\$\$([^\n]+?)\$\$|\\\[([^\n]+?)\\\])[ \t]*$/;
@@ -111,7 +111,7 @@ type Block =
 // --- inline ------------------------------------------------------------------
 
 function matchLink(text: string): { length: number; node: Inline } | null {
-  const match = /^(!?)\[((?:[^[\]\\]|\\.)*)\]\([ \t]*<?([^\s<>)]*)>?(?:[ \t]+"[^"]*")?[ \t]*\)/.exec(text);
+  const match = /^(!?)\[((?:[^[\]\\]|\\.)*)\]\([ \t]*<?((?:[^\s<>()]|\([^\s<>()]*\))*)>?(?:[ \t]+"[^"]*")?[ \t]*\)/.exec(text);
   if (!match) return null;
 
   const label = (match[2] ?? '').replace(/\\(.)/g, '$1');
@@ -217,6 +217,7 @@ export function parseInline(text: string): Inline[] {
   let index = 0;
   // Built on the first backtick, so a paragraph without code pays nothing.
   let mathScanEnd = 0;
+  let dollarScanEnd = 0;
   let findCode: ((at: number) => CodeSpan | null) | null = null;
   // Markers known to have no closing anywhere after the current position. A
   // closing is judged by its own position alone, so a later opener's possible
@@ -322,6 +323,14 @@ export function parseInline(text: string): Inline[] {
     // An underscore inside a word is snake_case, not emphasis — the single
     // most common false positive when a model talks about code or CSS.
     if ((char === '*' || char === '_') && !(char === '_' && isWordChar(source[index - 1]))) {
+      if (char === '*' && rest.startsWith('***')) {
+        const boldEm = /^\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/.exec(rest);
+        if (boldEm) {
+          push({ type: 'strong', children: [{ type: 'em', children: parseInline(boldEm[1] ?? '') }] });
+          index += boldEm[0].length;
+          continue;
+        }
+      }
       const double = char === '*' ? '**' : '__';
       if (!unclosed[double]) {
         const strong = STRONG[char].exec(rest);
@@ -352,12 +361,21 @@ export function parseInline(text: string): Inline[] {
       }
     }
 
-    if (char === '$') {
+    if (char === '$' && index >= dollarScanEnd) {
       const mathInline = /^\$((?!\s)(?:[^\$\\\n]|\\.)*?(?<!\s))\$(?!\d)/.exec(rest);
       if (mathInline && mathInline[1]) {
-        push({ type: 'math', value: mathInline[1], display: false });
-        index += mathInline[0].length;
-        continue;
+        const body = mathInline[1];
+        // Avoid treating currency spans like "$500 and $600" as inline math:
+        // a leading digit followed by words without math operators is prose.
+        const looksCurrency = /^\d[\d,.]*\s+[a-zA-Z]/.test(body) && !/[=+\-*/^_\\<>]/.test(body);
+        if (!looksCurrency) {
+          push({ type: 'math', value: body, display: false });
+          index += mathInline[0].length;
+          continue;
+        }
+      } else if (!mathInline) {
+        const nl = source.indexOf('\n', index + 1);
+        dollarScanEnd = nl === -1 ? source.length : nl;
       }
     }
 

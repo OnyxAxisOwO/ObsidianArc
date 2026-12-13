@@ -288,7 +288,7 @@ func checkRedirectURI(candidate string) error {
 		}
 	}
 	parsed, err := url.Parse(candidate)
-	if err != nil || parsed.Host == "" || parsed.Fragment != "" || strings.Contains(candidate, "#") {
+	if err != nil || parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || strings.Contains(candidate, "#") {
 		return ErrBadRedirectURI
 	}
 	switch parsed.Scheme {

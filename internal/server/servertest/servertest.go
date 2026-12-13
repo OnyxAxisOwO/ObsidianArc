@@ -377,6 +377,12 @@ func (in *Instance) EnrolTwoFactor(as *Session) *TwoFactor {
 	if enable.Code != http.StatusOK {
 		in.T.Fatalf("two-factor enable: %d %s", enable.Code, enable.Body.String())
 	}
+	for _, c := range enable.Result().Cookies() {
+		if c.Name == "obsidian_session" && c.Value != "" {
+			as.Cookie = c
+			break
+		}
+	}
 	codes := Decode[struct {
 		RecoveryCodes []string `json:"recovery_codes"`
 	}](in.T, enable)

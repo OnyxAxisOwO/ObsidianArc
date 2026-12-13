@@ -118,7 +118,7 @@ func representableStop(result adapter.Result, failure error) error {
 }
 
 func messagesResultError(result adapter.Result, failure error) error {
-	if failure == nil && result.Text == "" && result.Reasoning != "" && len(result.ToolCalls) == 0 {
+	if failure == nil && result.Text == "" && result.Reasoning != "" && len(result.ToolCalls) == 0 && len(result.ThinkingBlocks) == 0 {
 		return &adapter.Error{Kind: adapter.ErrorUpstream, Message: "The Messages protocol cannot represent an unsigned reasoning-only reply; use Chat Completions or Responses."}
 	}
 	return failure

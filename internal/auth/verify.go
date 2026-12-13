@@ -15,6 +15,7 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/database"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/mail"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
 )
 
 // Email verification.
@@ -200,6 +201,18 @@ func (s *Service) Verify(ctx context.Context, token string) (string, error) {
 		if _, err := tx.Exec(ctx, `UPDATE users SET updated_at = updated_at WHERE id = ?`, userID); err != nil {
 			return fmt.Errorf("auth: lock verification owner: %w", err)
 		}
+		account, err := s.users.ByID(ctx, tx, userID)
+		if err != nil {
+			if errors.Is(err, user.ErrNotFound) {
+				outcome = ErrVerificationInvalid
+				return nil
+			}
+			return fmt.Errorf("auth: read verification owner: %w", err)
+		}
+		if !account.IsActive() {
+			outcome = ErrVerificationInvalid
+			return nil
+		}
 		var email string
 		var expiresAt int64
 		if err := tx.QueryRow(ctx,
@@ -302,7 +315,15 @@ func (s *Service) VerifyCode(ctx context.Context, userID, code string) error {
 		}
 		account, err := s.users.ByID(ctx, tx, userID)
 		if err != nil {
-			return err
+			if errors.Is(err, user.ErrNotFound) {
+				outcome = ErrVerificationInvalid
+				return nil
+			}
+			return fmt.Errorf("auth: read verification owner: %w", err)
+		}
+		if !account.IsActive() {
+			outcome = ErrVerificationInvalid
+			return nil
 		}
 		now := time.Now().UnixMilli()
 		attempts, err := verificationAttemptBudget(ctx, tx, userID, now)

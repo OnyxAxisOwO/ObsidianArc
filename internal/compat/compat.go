@@ -79,6 +79,11 @@ type Handlers struct {
 	Guard  Guard
 	OnTurn func(context.Context, chat.TurnRecord)
 
+	// Optional generic turn hooks (implemented by enabled plugins) inspected
+	// before quota reservation / provider call and after generation finishes.
+	BeforeTurn func(context.Context, chat.TurnHookInput) error
+	AfterTurn  func(context.Context, chat.TurnHookOutput) error
+
 	// The operator's per-picture limit, read per request so a change takes
 	// effect without a restart. The browser reads the same setting, so /v1 and
 	// the browser cannot disagree about how large a picture may be. Nil or zero
@@ -594,6 +599,75 @@ func matchesRestriction(record model.Model, restrictions []string) bool {
 		}
 	}
 	return false
+}
+
+func (h *Handlers) checkBeforeTurn(ctx context.Context, who caller, resolved model.Resolved, prompt string) error {
+	if h.BeforeTurn == nil || strings.TrimSpace(prompt) == "" {
+		return nil
+	}
+	if err := h.BeforeTurn(ctx, chat.TurnHookInput{
+		User:   who.account,
+		Model:  resolved.Model,
+		Source: "api",
+		Prompt: prompt,
+	}); err != nil {
+		return translateGuardError(err)
+	}
+	return nil
+}
+
+func (h *Handlers) checkAfterTurn(ctx context.Context, who caller, resolved model.Resolved, requestID, prompt, reply string) error {
+	if h.AfterTurn == nil || strings.TrimSpace(reply) == "" {
+		return nil
+	}
+	if err := h.AfterTurn(ctx, chat.TurnHookOutput{
+		User:      who.account,
+		Model:     resolved.Model,
+		Source:    "api",
+		Prompt:    prompt,
+		Reply:     reply,
+		RequestID: requestID,
+	}); err != nil {
+		return translateGuardError(err)
+	}
+	return nil
+}
+
+func extractPromptText(req adapter.ChatRequest) string {
+	var b strings.Builder
+	write := func(s string) {
+		if strings.TrimSpace(s) == "" {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(s)
+	}
+	write(req.System)
+	for _, part := range req.SystemParts {
+		if part.Kind == adapter.PartText {
+			write(part.Text)
+		}
+	}
+	for _, msg := range req.Messages {
+		for _, part := range msg.Parts {
+			if part.Kind == adapter.PartText || part.Kind == adapter.PartToolResult {
+				write(part.Text)
+			}
+		}
+	}
+	return b.String()
+}
+
+func combineReplyText(reasoning, answer string) string {
+	if reasoning != "" && answer != "" {
+		return reasoning + "\n" + answer
+	}
+	if reasoning != "" {
+		return reasoning
+	}
+	return answer
 }
 
 // --- errors -------------------------------------------------------------------

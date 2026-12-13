@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,19 @@ func TestRefuseDestination(t *testing.T) {
 		// different host, so a zoned spelling of a refused address is refused too.
 		"[::%en0]:80",
 		"[fd00:ec2::254%en0]:80",
+		// Secondary IPv6 transition prefixes matching imagefetch.go:
+		// RFC 8215 local NAT64, deprecated IPv4-compatible, IPv4-translated, Teredo.
+		"[64:ff9b:1::a9fe:a9fe]:80",
+		"[64:ff9b:1::808:808]:443",
+		"[64:ff9b:1::808:808%en0]:443",
+		"[::a9fe:a9fe]:80",
+		"[::7f00:1]:80",
+		"[::a9fe:a9fe%en0]:80",
+		"[::ffff:0:169.254.169.254]:80",
+		"[::ffff:0:10.0.0.1]:80",
+		"[2001::1]:80",
+		"[2001:0:4136:e378:8000:63bf:3fff:fdd2]:443",
+		"[2001::1%en0]:80",
 		// An address that cannot be read is refused rather than guessed at.
 		"not-an-address:80",
 	}
@@ -50,9 +64,10 @@ func TestRefuseDestination(t *testing.T) {
 		// providers on it.
 		"100.101.102.103:11434",
 		"100.100.100.201:80",
-		// Ordinary public addresses.
+		// Ordinary public addresses (including 2001:4860::/32, which is NOT Teredo 2001:0000::/32).
 		"93.184.216.34:443",
 		"[2606:2800:220:1:248:1893:25c8:1946]:443",
+		"[2001:4860:4860::8888]:443",
 	}
 
 	for _, address := range refused {
@@ -64,6 +79,30 @@ func TestRefuseDestination(t *testing.T) {
 	for _, address := range allowed {
 		if err := refuseDestination("tcp", address, nil); err != nil {
 			t.Errorf("%s: refused with %v, want it allowed", address, err)
+		}
+	}
+}
+
+func TestEmbeddedIPv4Extraction(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"64:ff9b::a9fe:a9fe", "169.254.169.254", true},
+		{"2002:a9fe:a9fe::1", "169.254.169.254", true},
+		{"::a9fe:a9fe", "169.254.169.254", true},
+		{"::ffff:0:a9fe:a9fe", "169.254.169.254", true},
+		// Teredo: 0x56015601 bitwise-inverted = 0xa9fea9fe = 169.254.169.254
+		{"2001:0:4136:e378:8000:63bf:5601:5601", "169.254.169.254", true},
+		{"::1", "", false},
+		{"::", "", false},
+		{"2001:4860:4860::8888", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := EmbeddedIPv4(netip.MustParseAddr(tc.raw))
+		if ok != tc.ok || (ok && got.String() != tc.want) {
+			t.Errorf("EmbeddedIPv4(%s) = (%v, %v), want (%s, %v)", tc.raw, got, ok, tc.want, tc.ok)
 		}
 	}
 }

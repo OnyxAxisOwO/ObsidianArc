@@ -71,6 +71,7 @@ let inFlight = false;
 // window on purpose (a row committed late must not be missed), so the client
 // is where the duplicate stops.
 const seenIds = new Set<string>();
+const localToastIds = new Set<string>();
 
 /**
  * Runs one load or poll under the in-flight gate. The generation is taken
@@ -202,6 +203,7 @@ export function startNotifications(): void {
   notifications.value = [];
   unread.value = 0;
   seenIds.clear();
+  localToastIds.clear();
   toasts.value = [];
   cursor = 0;
   loaded = false;
@@ -221,6 +223,7 @@ function forgetAccount(): void {
   unread.value = 0;
   toasts.value = [];
   seenIds.clear();
+  localToastIds.clear();
   cursor = 0;
   loaded = false;
 }
@@ -243,6 +246,7 @@ export function dismissToast(id: string): void {
  * the same TOAST_CAP as polled arrivals so the stack does not grow unbounded.
  */
 export function pushToast(notification: Notification): void {
+  localToastIds.add(notification.id);
   const entry = { id: notification.id, notification };
   toasts.value = [...toasts.value, entry].slice(-TOAST_CAP);
 }
@@ -274,6 +278,10 @@ export async function markAllNotificationsRead(): Promise<void> {
 export async function openNotification(n: Notification, go: (link: string) => unknown): Promise<void> {
   dismissToast(n.id);
   if (n.link) void go(n.link);
+  // Local synthetic toasts (such as background image completion) do not exist
+  // on the server; marking read at their local timestamp would mark every
+  // unread server notification read too.
+  if (localToastIds.delete(n.id)) return;
   const gen = generation;
   try {
     await markNotificationsRead(n.created_at);

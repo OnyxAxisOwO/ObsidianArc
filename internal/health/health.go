@@ -385,13 +385,20 @@ func (s *Store) Prune(ctx context.Context, before int64) (int64, error) {
 // One token, no streaming, no system prompt. The answer is thrown away.
 func Probe(ctx context.Context, registry *adapter.Registry, upstream adapter.Provider, spec adapter.ModelSpec) (time.Duration, error) {
 	started := time.Now()
+	maxTokens := 1
+	// Reasoning models (o-series, GPT-5, Claude thinking) often reject a
+	// 1-token completion budget; 16 tokens keeps the probe tiny without false
+	// negatives.
+	if spec.SupportsReasoning {
+		maxTokens = 16
+	}
 	_, err := registry.Chat(ctx, upstream, adapter.ChatRequest{
 		Model: spec,
 		Messages: []adapter.Message{{
 			Role:  adapter.RoleUser,
 			Parts: []adapter.Part{{Kind: adapter.PartText, Text: "ping"}},
 		}},
-		MaxTokens: 1,
+		MaxTokens: maxTokens,
 		Stream:    false,
 		// A sink that discards. The non-streaming path still delivers the
 		// answer through it, so nil is a panic rather than a shortcut.

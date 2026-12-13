@@ -1,10 +1,13 @@
 <script lang="ts">
+import { onSignOut } from '@/stores/session';
+
 // Announcements shown during this page load, so an "every visit" one does not
 // reappear the moment it is dismissed. This lives in the plain script block,
 // not in setup: setup runs once per mount, and the bell is mounted again on
 // every move between the chat and the backoffice, which would forget what was
 // already shown and pop it up again.
 const shownThisVisit = new Set<string>();
+onSignOut(() => shownThisVisit.clear());
 </script>
 
 <script setup lang="ts">

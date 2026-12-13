@@ -17,7 +17,7 @@ import * as icons from '@/icons';
 import { absoluteTime } from '@/lib/format';
 import { within } from '@/lib/deadline';
 import type {
-  AccountFieldSpec, ArcPlugin, GuardSpec, KeyIssuingSpec, NotificationText, PluginConfig, PluginFactory, PluginHost, Text,
+  AccountFieldSpec, ArcPlugin, GuardSpec, KeyIssuingSpec, NotificationText, PluginConfig, PluginFactory, PluginHost, SiteDisclosure, Text,
   UserPanelSpec,
 } from './types';
 
@@ -182,6 +182,28 @@ export function userPanels(): UserPanelSpec[] {
 /** What the loaded plugins add to the API keys screen, in plugin name order. */
 export function keyIssuing(): KeyIssuingSpec[] {
   return loaded.value.flatMap((plugin) => (plugin.keyIssuing ? [plugin.keyIssuing] : []));
+}
+
+function safeDisclosureHref(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return /^(?:https?:\/\/|mailto:)/i.test(trimmed) ? trimmed : undefined;
+}
+
+/** Public compliance and storefront disclosures contributed by loaded plugins. */
+export function pluginDisclosures(): SiteDisclosure[] {
+  return loaded.value.flatMap((plugin) =>
+    (plugin.siteDisclosures?.(pluginConfig(plugin.name)) ?? [])
+      .map((item) => {
+        const text = item.text.trim();
+        const href = safeDisclosureHref(item.href);
+        return {
+          ...(item.label ? { label: item.label } : {}),
+          text,
+          ...(href ? { href } : {}),
+        };
+      })
+      .filter((item) => item.text !== ''));
 }
 
 export function guards(): Array<{ guard: GuardSpec; config: PluginConfig }> {

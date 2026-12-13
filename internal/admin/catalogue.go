@@ -274,6 +274,19 @@ type modelRequest struct {
 	InputTokenWeight     *float64 `json:"input_token_weight"`
 	OutputTokenWeight    *float64 `json:"output_token_weight"`
 	ReasoningTokenWeight *float64 `json:"reasoning_token_weight"`
+
+	PricingMode           *model.PricingMode   `json:"pricing_mode"`
+	InputPricePerM        *float64             `json:"input_price_per_m"`
+	OutputPricePerM       *float64             `json:"output_price_per_m"`
+	ThinkingPricePerM     *float64             `json:"thinking_price_per_m"`
+	CacheReadPricePerM    *float64             `json:"cache_read_price_per_m"`
+	CacheWritePricePerM   *float64             `json:"cache_write_price_per_m"`
+	CacheWrite1hPricePerM *float64             `json:"cache_write_1h_price_per_m"`
+	RequestPrice          *float64             `json:"request_price"`
+	PriceMultiplier       *float64             `json:"price_multiplier"`
+	PricingTierMode       *model.TierMode      `json:"pricing_tier_mode"`
+	PricingTiers          *[]model.PricingTier `json:"pricing_tiers"`
+	EnablePromptCache     *bool                `json:"enable_prompt_cache"`
 }
 
 // update is the edit a request asks for, field for field: nil keeps what the
@@ -282,35 +295,47 @@ type modelRequest struct {
 // request's own.
 func (body modelRequest) update() model.Update {
 	return model.Update{
-		ModelID:              body.ModelID,
-		APIName:              body.APIName,
-		SystemPrompt:         body.SystemPrompt,
-		DisplayName:          body.DisplayName,
-		Description:          body.Description,
-		Avatar:               body.Avatar,
-		Enabled:              body.Enabled,
-		Hidden:               body.Hidden,
-		SortOrder:            body.SortOrder,
-		SupportsReasoning:    body.SupportsReasoning,
-		SupportsImages:       body.SupportsImages,
-		SupportsVision:       body.SupportsVision,
-		SupportsStreaming:    body.SupportsStreaming,
-		SupportsSystemPrompt: body.SupportsSystemPrompt,
-		SupportsTools:        body.SupportsTools,
-		SupportsImageGen:     body.SupportsImageGen,
-		SupportsChatImageGen: body.SupportsChatImageGen,
-		EmulateTools:         body.EmulateTools,
-		ContextWindow:        body.ContextWindow,
-		MaxOutputTokens:      body.MaxOutputTokens,
-		RequestWeight:        body.RequestWeight,
-		InputTokenWeight:     body.InputTokenWeight,
-		OutputTokenWeight:    body.OutputTokenWeight,
-		ReasoningTokenWeight: body.ReasoningTokenWeight,
-		RouteToID:            body.RouteToID,
-		ReasoningStyle:       body.ReasoningStyle,
-		ReasoningTiers:       body.ReasoningTiers,
-		RequestOverride:      body.RequestOverride,
-		GroupGrants:          body.GroupGrants,
+		ModelID:               body.ModelID,
+		APIName:               body.APIName,
+		SystemPrompt:          body.SystemPrompt,
+		DisplayName:           body.DisplayName,
+		Description:           body.Description,
+		Avatar:                body.Avatar,
+		Enabled:               body.Enabled,
+		Hidden:                body.Hidden,
+		SortOrder:             body.SortOrder,
+		SupportsReasoning:     body.SupportsReasoning,
+		SupportsImages:        body.SupportsImages,
+		SupportsVision:        body.SupportsVision,
+		SupportsStreaming:     body.SupportsStreaming,
+		SupportsSystemPrompt:  body.SupportsSystemPrompt,
+		SupportsTools:         body.SupportsTools,
+		SupportsImageGen:      body.SupportsImageGen,
+		SupportsChatImageGen:  body.SupportsChatImageGen,
+		EmulateTools:          body.EmulateTools,
+		ContextWindow:         body.ContextWindow,
+		MaxOutputTokens:       body.MaxOutputTokens,
+		RequestWeight:         body.RequestWeight,
+		InputTokenWeight:      body.InputTokenWeight,
+		OutputTokenWeight:     body.OutputTokenWeight,
+		ReasoningTokenWeight:  body.ReasoningTokenWeight,
+		PricingMode:           body.PricingMode,
+		InputPricePerM:        body.InputPricePerM,
+		OutputPricePerM:       body.OutputPricePerM,
+		ThinkingPricePerM:     body.ThinkingPricePerM,
+		CacheReadPricePerM:    body.CacheReadPricePerM,
+		CacheWritePricePerM:   body.CacheWritePricePerM,
+		CacheWrite1hPricePerM: body.CacheWrite1hPricePerM,
+		RequestPrice:          body.RequestPrice,
+		PriceMultiplier:       body.PriceMultiplier,
+		PricingTierMode:       body.PricingTierMode,
+		PricingTiers:          body.PricingTiers,
+		EnablePromptCache:     body.EnablePromptCache,
+		RouteToID:             body.RouteToID,
+		ReasoningStyle:        body.ReasoningStyle,
+		ReasoningTiers:        body.ReasoningTiers,
+		RequestOverride:       body.RequestOverride,
+		GroupGrants:           body.GroupGrants,
 	}
 }
 
@@ -327,6 +352,7 @@ func (body modelRequest) createInput() model.CreateInput {
 		// Neutral by default: one credit per thousand tokens either way, and
 		// nothing charged simply for asking.
 		Weights: model.Weights{InputToken: 1, OutputToken: 1, ReasoningToken: 1},
+		Pricing: model.DefaultPricing(),
 	}
 	u := body.update()
 	setIf(&in.ModelID, u.ModelID)
@@ -361,6 +387,19 @@ func (body modelRequest) createInput() model.CreateInput {
 	setIf(&in.Weights.InputToken, u.InputTokenWeight)
 	setIf(&in.Weights.OutputToken, u.OutputTokenWeight)
 	setIf(&in.Weights.ReasoningToken, u.ReasoningTokenWeight)
+
+	setIf(&in.Pricing.PricingMode, u.PricingMode)
+	setIf(&in.Pricing.InputPricePerM, u.InputPricePerM)
+	setIf(&in.Pricing.OutputPricePerM, u.OutputPricePerM)
+	setIf(&in.Pricing.ThinkingPricePerM, u.ThinkingPricePerM)
+	setIf(&in.Pricing.CacheReadPricePerM, u.CacheReadPricePerM)
+	setIf(&in.Pricing.CacheWritePricePerM, u.CacheWritePricePerM)
+	setIf(&in.Pricing.CacheWrite1hPricePerM, u.CacheWrite1hPricePerM)
+	setIf(&in.Pricing.RequestPrice, u.RequestPrice)
+	setIf(&in.Pricing.PriceMultiplier, u.PriceMultiplier)
+	setIf(&in.Pricing.PricingTierMode, u.PricingTierMode)
+	setIf(&in.Pricing.PricingTiers, u.PricingTiers)
+	setIf(&in.EnablePromptCache, u.EnablePromptCache)
 	return in
 }
 

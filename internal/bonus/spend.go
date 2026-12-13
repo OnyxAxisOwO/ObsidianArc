@@ -256,6 +256,19 @@ func (s *Store) Refund(ctx context.Context, q database.Queryer, holds []Hold) er
 // room this one is about to spend, and it lasts only until that transaction
 // ends.
 func (s *Store) Settle(ctx context.Context, q database.Queryer, holds []Hold, cost float64, released bool) (float64, error) {
+	return s.settle(ctx, q, holds, cost, released, false)
+}
+
+// SettleAndRelease settles a turn's real cost and releases its holds in the
+// same row-locked update per grant or pool. Doing both in one statement removes
+// the transient window where used briefly exceeds amount before a separate
+// Refund runs, and ensures trailing holds beyond the turn's cost are refunded
+// atomically as well.
+func (s *Store) SettleAndRelease(ctx context.Context, q database.Queryer, holds []Hold, cost float64) (float64, error) {
+	return s.settle(ctx, q, holds, cost, false, true)
+}
+
+func (s *Store) settle(ctx context.Context, q database.Queryer, holds []Hold, cost float64, released, releaseHolds bool) (float64, error) {
 	left := cost
 	// The last hold on a pool that was the only payer takes whatever the others
 	// could not: the windows were never asked, so nothing else will.
@@ -266,11 +279,15 @@ func (s *Store) Settle(ctx context.Context, q database.Queryer, holds []Hold, co
 		}
 	}
 	for i, h := range holds {
-		if left <= Epsilon {
+		if !releaseHolds && left <= Epsilon {
 			break
 		}
 		if h.Pool != "" {
-			charged, err := s.settlePool(ctx, q, h, left, released, i == last)
+			want := left
+			if want <= Epsilon {
+				want = 0
+			}
+			charged, err := s.settlePool(ctx, q, h, want, released, i == last && want > 0, releaseHolds)
 			if err != nil {
 				return 0, err
 			}
@@ -308,12 +325,25 @@ func (s *Store) Settle(ctx context.Context, q database.Queryer, holds []Hold, co
 		if !released {
 			room += h.Amount
 		}
-		charge := min(left, room)
-		if charge <= 0 {
-			continue
+		charge := 0.0
+		if left > Epsilon {
+			charge = min(left, room)
+			if charge < 0 {
+				charge = 0
+			}
 		}
-		if _, err := q.Exec(ctx, `UPDATE bonus_grants SET used = used + ? WHERE id = ?`, charge, h.GrantID); err != nil {
-			return 0, fmt.Errorf("bonus: settle: %w", err)
+		if releaseHolds {
+			// Subtract the hold and add the final charge in one statement so used
+			// never transiently climbs above amount while the hold is released.
+			if _, err := q.Exec(ctx, `UPDATE bonus_grants SET used =
+				CASE WHEN used - ? < 0 THEN 0 ELSE used - ? END + ? WHERE id = ?`,
+				h.Amount, h.Amount, charge, h.GrantID); err != nil {
+				return 0, fmt.Errorf("bonus: settle: %w", err)
+			}
+		} else if charge > 0 {
+			if _, err := q.Exec(ctx, `UPDATE bonus_grants SET used = used + ? WHERE id = ?`, charge, h.GrantID); err != nil {
+				return 0, fmt.Errorf("bonus: settle: %w", err)
+			}
 		}
 		left -= charge
 	}

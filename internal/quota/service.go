@@ -9,9 +9,12 @@ import (
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/bonus"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/database"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/group"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/id"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/model"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/wallet"
 )
 
 // ExceededError says which window stopped a request and when it frees up.
@@ -36,6 +39,10 @@ type Service struct {
 	settings *settings.Service
 	// The bonus bars spent beside the windows; nil means there are none.
 	bonus *bonus.Store
+	// Prepaid wallet and group stores enabling quota/wallet coexistence; nil
+	// keeps the service in pure rolling-quota mode.
+	wallet *wallet.Store
+	groups *group.Store
 
 	// Generations in flight per account. See Begin.
 	mu       sync.Mutex
@@ -48,6 +55,33 @@ func NewService(db *database.DB, policies *Store, set *settings.Service) *Servic
 
 // SetBonus turns on spending from bonus bars. It is set once, at start.
 func (s *Service) SetBonus(store *bonus.Store) { s.bonus = store }
+
+// SetWallet attaches the prepaid wallet store for coexisting quota + wallet billing.
+func (s *Service) SetWallet(store *wallet.Store) { s.wallet = store }
+
+// SetGroups attaches the group store so ReserveFor and SummaryFor honor each
+// group's billing_mode and billing_multiplier.
+func (s *Service) SetGroups(store *group.Store) { s.groups = store }
+
+// BillingFor returns the group's billing mode and multiplier for account.
+func (s *Service) BillingFor(ctx context.Context, account user.User) (group.BillingMode, float64) {
+	if s.groups == nil || account.GroupID == "" {
+		return group.BillingQuotaThenWallet, 1
+	}
+	g, err := s.groups.ByID(ctx, nil, account.GroupID)
+	if err != nil {
+		return group.BillingQuotaThenWallet, 1
+	}
+	mode := g.BillingMode
+	if !mode.Valid() {
+		mode = group.BillingQuotaThenWallet
+	}
+	mult := g.BillingMultiplier
+	if mult <= 0 {
+		mult = 1
+	}
+	return mode, mult
+}
 
 // Policies returns the store, for the administration handlers.
 func (s *Service) Policies() *Store { return s.policies }
@@ -80,11 +114,44 @@ func (s *Service) exempt(account user.User) bool {
 // everything else. Output is the term that can run away, and the term an
 // attacker controls by asking for more.
 type Estimate struct {
-	Tokens  int64
-	Credits float64
+	Tokens     int64
+	Credits    float64
+	CostMicros int64
 }
 
-func (e Estimate) empty() bool { return e.Tokens <= 0 && e.Credits <= 0 }
+// EstimateHint carries optional request-specific prompt, output, and reasoning
+// token hints on a request context so reservation deposits account for large
+// contexts and extended thinking budgets without changing gateway Guard
+// signatures.
+type EstimateHint struct {
+	PromptTokens    int
+	MaxOutputTokens int
+	ReasoningBudget int
+}
+
+type estimateHintKey struct{}
+
+// WithEstimateHint attaches an EstimateHint to ctx for ReserveFor callers.
+func WithEstimateHint(ctx context.Context, hint EstimateHint) context.Context {
+	return context.WithValue(ctx, estimateHintKey{}, hint)
+}
+
+// EstimateHintFrom returns the EstimateHint carried on ctx, or zero.
+func EstimateHintFrom(ctx context.Context) EstimateHint {
+	if hint, ok := ctx.Value(estimateHintKey{}).(EstimateHint); ok {
+		return hint
+	}
+	return EstimateHint{}
+}
+
+func (e Estimate) empty() bool { return e.Tokens <= 0 && e.Credits <= 0 && e.CostMicros <= 0 }
+
+func (e Estimate) micros() int64 {
+	if e.CostMicros > 0 {
+		return e.CostMicros
+	}
+	return model.UnitsToMicros(e.Credits)
+}
 
 // AutoReset spends whatever restores this account's allowance for the needed
 // window. It receives the reservation transaction and the exceeded window,

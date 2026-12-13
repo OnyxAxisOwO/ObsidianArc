@@ -910,16 +910,26 @@ func ImageTurnRecord(
 	account user.User, resolved model.Resolved, requestID string,
 	startedAt time.Time, images int, status Status, code string,
 ) TurnRecord {
-	// A call that came back empty still reached the provider, and the turn
-	// path charges a failed generation the same way.
-	billable := max(1, images)
+	var (
+		credits    float64
+		costMicros int64
+	)
+	// Failed image calls that produced zero images are not billed; successful
+	// calls are billed per picture returned (at least one for a 200 OK call).
+	if !(status == StatusError && images == 0) {
+		billable := max(1, images)
+		perImage := resolved.Model.CalculateCost(adapter.Usage{}, 1)
+		credits = perImage.Credits * float64(billable)
+		costMicros = perImage.CostMicros * int64(billable)
+	}
 	return TurnRecord{
 		User:         account,
 		Model:        resolved.Model,
 		ProviderID:   resolved.Provider.ID,
 		ProviderName: resolved.Provider.Name,
 		RequestID:    requestID,
-		Credits:      resolved.Model.Credits(adapter.Usage{}) * float64(billable),
+		Credits:      credits,
+		CostMicros:   costMicros,
 		Status:       status,
 		ErrorCode:    code,
 		StartedAt:    startedAt,
@@ -1068,6 +1078,29 @@ func (h *Handlers) generateImage(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
+	// Decode reference pictures and release the global decoding slot BEFORE
+	// external Turnstile/plugin-guard HTTP calls and quota database locks so a
+	// slow external check never starves uploads across the instance.
+	var rawImages []string
+	if len(body.Images) > 0 {
+		rawImages = body.Images
+	} else if body.Image != "" {
+		rawImages = []string{body.Image}
+	}
+	if len(rawImages) > MaxReferenceImages {
+		return httpx.BadRequest("At most %d reference images may be provided.", MaxReferenceImages)
+	}
+	parts, err := DecodeReferencePictures(rawImages, ceiling)
+	if err != nil {
+		var refused *ReferenceError
+		if errors.As(err, &refused) {
+			return httpx.BadRequest("%s", refused.Message)
+		}
+		return err
+	}
+	body.Image, body.Images, rawImages = "", nil, nil
+	releaseDecode()
+
 	// Before the model is authorized and the quota is claimed: a refused
 	// challenge costs nothing, and a script that fails one holds no slot.
 	if err := h.requireImageChallenge(r, account, body); err != nil {
@@ -1101,6 +1134,17 @@ func (h *Handlers) generateImage(w http.ResponseWriter, r *http.Request) error {
 		n = MaxImagesPerRequest
 	}
 
+	if strings.TrimSpace(body.Prompt) != "" {
+		if err := h.service.CheckBeforeTurn(r.Context(), TurnHookInput{
+			User:   account,
+			Model:  resolved.Model,
+			Source: "web",
+			Prompt: body.Prompt,
+		}); err != nil {
+			return translatePrepareError(err)
+		}
+	}
+
 	if h.service.Authorize != nil {
 		release, err := h.service.Authorize(r.Context(), TurnRequest{
 			User:     account,
@@ -1126,35 +1170,11 @@ func (h *Handlers) generateImage(w http.ResponseWriter, r *http.Request) error {
 		N:              n,
 		ResponseFormat: resolved.Upstream.ImageResponseFormat(),
 	}
-
-	var rawImages []string
-	if len(body.Images) > 0 {
-		rawImages = body.Images
-	} else if body.Image != "" {
-		rawImages = []string{body.Image}
-	}
-	if len(rawImages) > MaxReferenceImages {
-		return httpx.BadRequest("At most %d reference images may be provided.", MaxReferenceImages)
-	}
-
-	parts, err := DecodeReferencePictures(rawImages, ceiling)
-	if err != nil {
-		var refused *ReferenceError
-		if errors.As(err, &refused) {
-			return httpx.BadRequest("%s", refused.Message)
-		}
-		return err
-	}
 	if len(parts) > 0 {
 		imgReq.Images = parts
 		imgReq.Image = parts[0].Data
 		imgReq.ImageMime = parts[0].Mime
 	}
-
-	// The pictures now live decoded in imgReq. The base64 they came from can be
-	// collected, and the slot goes back before a call that may take minutes.
-	body.Image, body.Images, rawImages = "", nil, nil
-	releaseDecode()
 
 	result, genErr := h.service.GenerateImage(r.Context(), resolved, imgReq)
 

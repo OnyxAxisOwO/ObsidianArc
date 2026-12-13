@@ -125,6 +125,9 @@ const (
 	PartToolCall PartKind = "tool_call"
 	// What that call returned.
 	PartToolResult PartKind = "tool_result"
+	// Signed extended thinking blocks replayed on Anthropic continuations.
+	PartThinking         PartKind = "thinking"
+	PartRedactedThinking PartKind = "redacted_thinking"
 )
 
 // Part is one piece of a message. Images travel as raw bytes plus a media
@@ -152,6 +155,8 @@ type Part struct {
 	ToolName     string
 	ToolArgs     string
 	ToolIsError  bool
+	Signature    string
+	RedactedData string
 	CacheControl *CacheControl
 }
 
@@ -290,14 +295,30 @@ const (
 	// the call is complete, which costs the caller nothing: an agent waits
 	// for the whole call before running anything anyway.
 	EventToolCall
+	// Anthropic extended thinking cryptographic signature delta and redacted
+	// thinking blocks, forwarded losslessly to /v1/messages callers so tool
+	// continuations can replay them.
+	EventThinkingSignature
+	EventRedactedThinking
 )
 
 type Event struct {
-	Type     EventType
-	Text     string
-	Usage    Usage
-	ToolCall ToolCall
-	Refusal  bool
+	Type         EventType
+	Text         string
+	Signature    string
+	RedactedData string
+	Usage        Usage
+	ToolCall     ToolCall
+	Refusal      bool
+}
+
+// ThinkingBlock records one Anthropic thinking or redacted_thinking content
+// block so callers can replay signed thinking across multi-turn tool loops.
+type ThinkingBlock struct {
+	Thinking     string
+	Signature    string
+	Redacted     bool
+	RedactedData string
 }
 
 type Usage struct {
@@ -339,10 +360,18 @@ func (u Usage) Merge(next Usage) Usage {
 	if next.ReasoningTokens > 0 || next.outputReported {
 		u.ReasoningTokens = next.ReasoningTokens
 	}
-	if next.inputReported || next.CacheReadTokens > 0 || next.CacheCreationTokens > 0 {
+	// Preserve already-reported cache counts when a later chunk reports
+	// input totals without repeating prompt_tokens_details / cache fields.
+	if next.CacheReadTokens > 0 || (next.inputReported && u.CacheReadTokens == 0) {
 		u.CacheReadTokens = next.CacheReadTokens
+	}
+	if next.CacheCreationTokens > 0 || (next.inputReported && u.CacheCreationTokens == 0) {
 		u.CacheCreationTokens = next.CacheCreationTokens
+	}
+	if next.CacheCreation5mTokens > 0 || (next.inputReported && u.CacheCreation5mTokens == 0) {
 		u.CacheCreation5mTokens = next.CacheCreation5mTokens
+	}
+	if next.CacheCreation1hTokens > 0 || (next.inputReported && u.CacheCreation1hTokens == 0) {
 		u.CacheCreation1hTokens = next.CacheCreation1hTokens
 	}
 	u.inputReported = u.inputReported || next.inputReported
@@ -355,9 +384,10 @@ func (u Usage) Merge(next Usage) Usage {
 }
 
 type Result struct {
-	Text      string
-	Refusal   string
-	Reasoning string
+	Text           string
+	Refusal        string
+	Reasoning      string
+	ThinkingBlocks []ThinkingBlock
 	// Every call the model asked for this turn, in the order it asked. More
 	// than one is ordinary: both protocols let a model open several at once,
 	// and an agent runs them in parallel.

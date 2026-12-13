@@ -61,18 +61,58 @@ func (h *Handlers) createAnnouncement(w http.ResponseWriter, r *http.Request) er
 	return httpx.WriteJSON(w, http.StatusCreated, map[string]any{"announcement": record})
 }
 
+type announcementPatch struct {
+	Title               *string                   `json:"title"`
+	Body                *string                   `json:"body"`
+	DisplayMode         *announcement.DisplayMode `json:"display_mode"`
+	DismissAfterSeconds *int                      `json:"dismiss_after_seconds"`
+	Published           *bool                     `json:"published"`
+	Pinned              *bool                     `json:"pinned"`
+}
+
 func (h *Handlers) updateAnnouncement(w http.ResponseWriter, r *http.Request) error {
 	announcementID, err := pathID(r, "id")
 	if err != nil {
 		return err
 	}
 
-	var body announcementRequest
+	var body announcementPatch
 	if err := httpx.DecodeJSON(w, r, &body, maxAnnouncementBody); err != nil {
 		return err
 	}
 
-	record, err := h.announcements.Update(r.Context(), announcementID, body.input())
+	existing, err := h.announcements.ByID(r.Context(), announcementID)
+	if err != nil {
+		return announcement.TranslateError(err)
+	}
+	in := announcement.Input{
+		Title:               existing.Title,
+		Body:                existing.Body,
+		DisplayMode:         existing.DisplayMode,
+		DismissAfterSeconds: existing.DismissAfterSeconds,
+		Published:           existing.Published,
+		Pinned:              existing.Pinned,
+	}
+	if body.Title != nil {
+		in.Title = *body.Title
+	}
+	if body.Body != nil {
+		in.Body = *body.Body
+	}
+	if body.DisplayMode != nil {
+		in.DisplayMode = *body.DisplayMode
+	}
+	if body.DismissAfterSeconds != nil {
+		in.DismissAfterSeconds = *body.DismissAfterSeconds
+	}
+	if body.Published != nil {
+		in.Published = *body.Published
+	}
+	if body.Pinned != nil {
+		in.Pinned = *body.Pinned
+	}
+
+	record, err := h.announcements.Update(r.Context(), announcementID, in)
 	if err != nil {
 		return announcement.TranslateError(err)
 	}

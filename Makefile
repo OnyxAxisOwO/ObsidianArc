@@ -27,6 +27,7 @@ $(foreach _arc_name,$(.VARIABLES),$(if $(filter command line,$(origin $(_arc_nam
 # is the only $(shell), and it runs only when VERSION was not set.
 override PLUGINS := $(value PLUGINS)
 override PACKAGES := $(value PACKAGES)
+override CORE_ONLY := $(value CORE_ONLY)
 ifeq ($(origin ARCH),undefined)
 ARCH := amd64
 else
@@ -67,12 +68,10 @@ endif
 LDFLAGS := -s -w -X main.version=$(VERSION)
 GOFLAGS := -trimpath
 
-# Which plugins under plugins/ the binary carries. Each is compiled in by its
-# build tag (cmd/server/plugin_<name>.go); one left out contributes no code,
-# no route and no table. This repository ships none, so the default is the
-# core alone — which is also what a bare `go build ./cmd/server` produces.
-# An instance that runs plugins builds from wherever they live, with them
-# laid over this tree, and passes PLUGINS itself.
+# Which plugins under plugins/ the binary carries. Built-in plugins (commerce,
+# moderation) are compiled in by default via `//go:build !core_only`; pass
+# CORE_ONLY=1 to omit them. Optional overlaid plugins are compiled in by their
+# build tag (cmd/server/plugin_<name>.go, `//go:build plugin_<name>`) via PLUGINS.
 # Plugin packages (*.arcx) the deployment ships with, as paths, named the way
 # `arcpack build` names them (<name>-<version>.arcx). They travel in the image
 # and are installed, updated or taken over at boot — see OBSIDIAN_PLUGIN_DIR.
@@ -83,6 +82,11 @@ GOFLAGS := -trimpath
 # removal of allowed characters that VERSION gets above. A name holds letters,
 # digits, dot, underscore, plus and minus; a path may also hold slashes. Neither
 # may start with a dash, which echo and cp read as an option.
+ifneq ($(value CORE_ONLY),)
+ifneq ($(value CORE_ONLY),1)
+$(error CORE_ONLY "$(value CORE_ONLY)" is refused: pass CORE_ONLY=1 or leave it empty)
+endif
+endif
 EMPTY :=
 SPACE := $(EMPTY) $(EMPTY)
 NAME_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z \
@@ -99,11 +103,15 @@ PLAIN_SEEN := $(value PLUGINS) $(value PACKAGES)
 ifneq ($(PLAIN_LEFT),)
 $(error "$(PLAIN_SEEN)" is refused: a plugin name may hold only letters, digits, dot, underscore, plus and minus, and a package path may also hold slashes, because both reach a shell. Neither may start with a dash. Rename the package file, or pass plain names)
 endif
+BUILTIN_PLUGINS := commerce moderation
+ACTIVE_BUILTINS := $(if $(CORE_ONLY),,$(BUILTIN_PLUGINS))
 PACKAGE_NAMES := $(foreach f,$(PACKAGES),$(firstword $(subst -, ,$(basename $(notdir $(f))))))
-PLUGIN_TAGS := $(strip $(foreach p,$(PLUGINS),plugin_$(p)))
+SHIPPED_PLUGINS := $(strip $(PLUGINS) $(PACKAGE_NAMES) $(filter-out $(PLUGINS) $(PACKAGE_NAMES),$(ACTIVE_BUILTINS)))
+PLUGIN_TAGS := $(strip $(if $(CORE_ONLY),core_only) $(foreach p,$(PLUGINS),plugin_$(p)))
 TAGS := -tags "$(PLUGIN_TAGS)"
-# Every plugin in the tree, for vetting the tagged files whatever PLUGINS is.
-ALL_PLUGIN_TAGS := $(foreach p,$(notdir $(wildcard plugins/*)),plugin_$(p))
+# Optional overlaid plugins in the tree (built-ins compile by default via
+# !core_only), for vetting tagged files whatever PLUGINS is.
+ALL_PLUGIN_TAGS := $(foreach p,$(filter-out $(BUILTIN_PLUGINS),$(notdir $(wildcard plugins/*))),plugin_$(p))
 
 # Where `make deploy` sends a release. The directory is the Arc Compose
 # project on the production host (see AGENTS.md: Arc, never Chat); the host
@@ -153,7 +161,7 @@ server:
 ## version: print the version this build would carry, and its plugins
 version:
 	@echo "$(VERSION)"
-	@echo plugins: $(if $(strip $(PLUGINS) $(PACKAGE_NAMES)),$(PLUGINS) $(PACKAGE_NAMES),none)
+	@echo plugins: $(if $(SHIPPED_PLUGINS),$(SHIPPED_PLUGINS),none)
 
 ## run: production-shaped local run against the embedded bundle
 run: server
@@ -203,6 +211,7 @@ test-race:
 vet:
 	cd sdk && go vet ./...
 	go vet ./...
+	go vet -tags "core_only" ./cmd/server
 	go vet -tags "$(ALL_PLUGIN_TAGS)" ./cmd/server
 	@test -z "$$(gofmt -l cmd internal plugins sdk)" || { echo "gofmt would rewrite:"; gofmt -l cmd internal plugins sdk; echo "run: make fmt"; exit 1; }
 
@@ -220,7 +229,7 @@ clean:
 	find internal/web/dist -mindepth 1 ! -name .gitkeep -delete
 
 docker:
-	docker build --build-arg "VERSION=$(VERSION)" --build-arg PLUGINS="$(PLUGINS)" -t "obsidian-arc:$(VERSION)" -t obsidian-arc:latest .
+	docker build --build-arg "VERSION=$(VERSION)" --build-arg PLUGINS="$(PLUGINS)" --build-arg CORE_ONLY="$(CORE_ONLY)" -t "obsidian-arc:$(VERSION)" -t obsidian-arc:latest .
 
 ## release: compile here what the server would otherwise compile for minutes —
 ## the frontend and a static Linux binary — into dist/, with the image recipe
@@ -239,7 +248,7 @@ package:
 	for f in $(PACKAGES); do cp "$$f" dist/plugins/; done
 	echo "$(VERSION)" > dist/VERSION
 	echo $(ARCH) > dist/ARCH
-	echo $(PLUGINS) $(PACKAGE_NAMES) > dist/PLUGIN_LIST
+	echo $(SHIPPED_PLUGINS) > dist/PLUGIN_LIST
 
 override export DEPLOY_DIR := $(value DEPLOY_DIR)
 override export DEPLOY_HOST := $(value DEPLOY_HOST)

@@ -7,6 +7,7 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/auth"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/bonus"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/httpx"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/wallet"
 )
 
 // Handlers serves a user their own usage. Everything administrative — reading
@@ -36,6 +37,13 @@ func (h *Handlers) mine(w http.ResponseWriter, r *http.Request) error {
 // carrying which window tripped and when it frees up — the only part a user
 // can act on.
 func TranslateError(err error) error {
+	if errors.Is(err, wallet.ErrInsufficientBalance) {
+		return (&httpx.Error{
+			Status:  http.StatusPaymentRequired,
+			Code:    "insufficient_balance",
+			Message: "Insufficient wallet balance. Top up your wallet to continue.",
+		}).WithCause(err)
+	}
 	var pool *bonus.PoolExhaustedError
 	if errors.As(err, &pool) {
 		reason := "empty"

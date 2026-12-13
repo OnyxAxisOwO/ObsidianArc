@@ -48,6 +48,8 @@ var (
 	// for it. A guard that cannot answer refuses, and so does this.
 	ErrSignupRefused     = errors.New("oauth: a sign-up guard refused this sign-up")
 	errNeedsSignupGuards = errors.New("oauth: sign-up guards must run before opening this account")
+	// The pending sign-up ticket was already consumed by another request.
+	ErrStaleSignup = errors.New("oauth: that sign-up ticket has already been spent")
 )
 
 // MoreDetailsNeeded says the sign-in stopped one step short.
@@ -90,6 +92,11 @@ type Details struct {
 	// the completion form was shown it.
 	Invite        string
 	LegalAccepted map[string]bool
+	// Optional single-use pending signup ticket spent atomically inside the
+	// account-creation transaction so replaying the cookie cannot open a second
+	// account or spend another invite code.
+	TicketNonce  string
+	TicketExpiry int64
 }
 
 // credentials names the three settings each provider is configured with.
@@ -356,6 +363,15 @@ func (s *Service) resolve(
 	if identity.Issuer != source {
 		return user.User{}, ErrUnavailable
 	}
+	if details.TicketNonce != "" {
+		spent, err := s.store.IsStateSpent(ctx, nil, "signup:"+details.TicketNonce)
+		if err != nil {
+			return user.User{}, err
+		}
+		if spent {
+			return user.User{}, ErrStaleSignup
+		}
+	}
 	// A completion that carries an invite code is a guess at it, and the paid
 	// screening below runs before the transaction that would refuse the guess.
 	// The place in the budget is taken before that work and held to the end of
@@ -378,6 +394,51 @@ func (s *Service) resolve(
 	if email == "" {
 		email = strings.TrimSpace(details.Email)
 	}
+	// Cheap local validation for completion forms before spending paid email
+	// screening credits or Argon2id CPU/memory, so an attacker cannot loop an
+	// invalid username/password on a single signup ticket to DoS the server.
+	if !ask {
+		linkedExisting := false
+		if found, err := s.store.Account(ctx, nil, identity.Provider, identity.Subject, identity.Issuer); err == nil && found != "" {
+			linkedExisting = true
+		} else if err != nil && !errors.Is(err, ErrNoIdentity) {
+			return user.User{}, err
+		}
+		if !linkedExisting && identity.Email != "" && !identity.EmailUnverified && s.settings.Bool(settings.OAuthLinkByEmail) {
+			if existing, err := s.users.ByEmail(ctx, nil, identity.Email); err == nil && existing.EmailProvenAt != 0 && !existing.IsAdmin() {
+				linkedExisting = true
+			}
+		}
+		if !linkedExisting {
+			if s.settings.Bool(settings.OAuthRequirePassword) && strings.TrimSpace(details.Password) == "" {
+				return user.User{}, auth.ErrPasswordTooShort
+			}
+			if pw := details.Password; strings.TrimSpace(pw) != "" {
+				if !s.settings.Bool(settings.OAuthAllowPassword) {
+					return user.User{}, ErrPasswordNotAllowed
+				}
+				if err := auth.ValidatePassword(pw); err != nil {
+					return user.User{}, err
+				}
+			}
+			if desired := strings.TrimSpace(details.Username); desired != "" {
+				if err := user.ValidateUsername(desired); err != nil {
+					return user.User{}, err
+				}
+			} else if s.settings.Bool(settings.OAuthRequireUsername) {
+				return user.User{}, user.ErrInvalidUsername
+			}
+			if email != "" {
+				if err := user.ValidateEmail(email); err != nil {
+					return user.User{}, err
+				}
+			}
+			if err := s.auth.CheckLegalAcceptance(details.LegalAccepted); err != nil {
+				return user.User{}, err
+			}
+		}
+	}
+
 	screened := false
 	var screeningErr error
 	if email != "" {
@@ -459,6 +520,20 @@ func (s *Service) resolve(
 		passwordHash = hash
 	}
 
+	consumeTicket := func(tx *database.Tx) error {
+		if details.TicketNonce == "" {
+			return nil
+		}
+		spent, err := s.store.SpendState(ctx, tx, "signup:"+details.TicketNonce, details.TicketExpiry)
+		if err != nil {
+			return err
+		}
+		if !spent {
+			return ErrStaleSignup
+		}
+		return nil
+	}
+
 	var account user.User
 	// Whether this call opened the account. Only then is an address somebody
 	// typed one this instance asked for; a returning sign-in never is.
@@ -470,6 +545,9 @@ func (s *Service) resolve(
 			// The common path, and the cheap one: somebody signing in again.
 			found, err := s.store.Account(ctx, tx, identity.Provider, identity.Subject, identity.Issuer)
 			if err == nil {
+				if err := consumeTicket(tx); err != nil {
+					return err
+				}
 				account, err = s.returning(ctx, tx, found, identity)
 				return err
 			}
@@ -488,6 +566,9 @@ func (s *Service) resolve(
 			// Read again under the lock: the request that was ahead of this one
 			// may have just connected this very identity.
 			if found, err := s.store.Account(ctx, tx, identity.Provider, identity.Subject, identity.Issuer); err == nil {
+				if err := consumeTicket(tx); err != nil {
+					return err
+				}
 				account, err = s.returning(ctx, tx, found, identity)
 				return err
 			} else if !errors.Is(err, ErrNoIdentity) {
@@ -516,7 +597,7 @@ func (s *Service) resolve(
 			// address, and an operator's account must not be one sign-in away
 			// from that; an administrator connects a provider from Settings,
 			// signed in, like anybody whose address was never proved.
-			if identity.Email != "" {
+			if identity.Email != "" && !identity.EmailUnverified {
 				existing, err := s.users.ByEmail(ctx, tx, identity.Email)
 				switch {
 				case err == nil:
@@ -526,6 +607,9 @@ func (s *Service) resolve(
 					}
 					if !existing.IsActive() {
 						return &auth.AccountDisabledError{Reason: existing.BanReason}
+					}
+					if err := consumeTicket(tx); err != nil {
+						return err
 					}
 					if err := s.store.Link(ctx, tx, existing.ID, identity); err != nil {
 						// The account already answers to a different account at
@@ -708,6 +792,9 @@ func (s *Service) resolve(
 				if err != nil {
 					return err
 				}
+			}
+			if err := consumeTicket(tx); err != nil {
+				return err
 			}
 			if err := s.store.Link(ctx, tx, created.ID, identity); err != nil {
 				return err
@@ -935,6 +1022,9 @@ func (s *Service) Disconnect(ctx context.Context, userID, provider string) error
 	// behind that value; unbinding it would leave the value without a way to
 	// prove it. Deleting the account is the only way it comes off.
 	if binding := s.bound(); binding != nil && provider == binding.Provider {
+		return ErrOIDCPinned
+	}
+	if provider == "oidc" && s.RequireForAll() {
 		return ErrOIDCPinned
 	}
 	return s.db.Tx(ctx, func(tx *database.Tx) error {

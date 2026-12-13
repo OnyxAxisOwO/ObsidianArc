@@ -33,8 +33,8 @@ const GREEK_UPPER: Record<string, string> = {
 
 const BIN_OPS: Record<string, string> = {
   pm: '±', mp: '∓', times: '×', div: '÷', cdot: '·', circ: '∘',
-  bullet: '•', star: '⋆', ast: '*', cap: '∩', cup: '∪', vee: '∨',
-  wedge: '∧', oplus: '⊕', otimes: '⊗', odot: '⊙', ominus: '⊖',
+  bullet: '•', star: '⋆', ast: '*', cap: '∩', cup: '∪', vee: '∨', lor: '∨',
+  wedge: '∧', land: '∧', oplus: '⊕', otimes: '⊗', odot: '⊙', ominus: '⊖',
   setminus: '∖', wr: '≀', diamond: '⋄',
 };
 
@@ -70,6 +70,7 @@ const MISC_SYMBOLS: Record<string, string> = {
   nexists: '∄', emptyset: '∅', varnothing: '∅', hbar: 'ℏ', ell: 'ℓ',
   Re: 'ℜ', Im: 'ℑ', top: '⊤', bot: '⊥', angle: '∠', triangle: '△',
   prime: '′', dots: '…', cdots: '⋯', ldots: '…', vdots: '⋮', ddots: '⋱',
+  neg: '¬', lnot: '¬',
 };
 
 const SPACES: Record<string, string> = {
@@ -518,7 +519,8 @@ class Parser {
       return sqrt;
     }
 
-    // Font variants
+    // Font variants — map ASCII letters to Unicode Mathematical Alphanumerics
+    // because MathML Core deprecated non-normal mathvariant values in Chromium/Safari.
     if (cmd === 'mathbf' || cmd === 'mathit' || cmd === 'mathbb' || cmd === 'mathcal' || cmd === 'mathsf' || cmd === 'mathtt') {
       const variantMap: Record<string, string> = {
         mathbf: 'bold',
@@ -529,28 +531,58 @@ class Parser {
         mathtt: 'monospace',
       };
       const inner = this.parseArg();
-      if (cmd === 'mathbb') {
-        const text = inner.textContent;
-        if (text && Object.hasOwn(BLACKBOARD_LETTERS, text)) {
-          inner.textContent = BLACKBOARD_LETTERS[text]!;
-          return inner;
-        }
-      }
+      applyMathVariantUnicode(inner, cmd);
       inner.setAttribute('mathvariant', variantMap[cmd]!);
       return inner;
     }
 
-    // Delimiter escapes: \{ and \}
-    if (cmd === '{' || cmd === '}') {
+    // Escaped literal punctuation: \{ \} \% \$ \_ \& \#
+    if (cmd === '{' || cmd === '}' || cmd === '%' || cmd === '$' || cmd === '_' || cmd === '&' || cmd === '#') {
       return m('mo', cmd);
     }
 
-    // Negations
+    // Negations: common precomposed Unicode operators with U+0338 combining overlay fallback.
     if (cmd === 'not') {
       const next = this.parseArg();
-      if (next.textContent === '=') next.textContent = '≠';
-      else if (next.textContent === '∈') next.textContent = '∉';
+      const negMap: Record<string, string> = {
+        '=': '≠', '∈': '∉', '⊂': '⊄', '⊆': '⊈', '⊃': '⊅', '⊇': '⊉',
+        '<': '≮', '>': '≯', '≤': '≰', '≥': '≱', '≡': '≢', '≈': '≉',
+        '∼': '≁', '≃': '≄', '≅': '≇', '∣': '∤', '|': '∤',
+      };
+      const raw = next.textContent ?? '';
+      if (Object.hasOwn(negMap, raw)) {
+        next.textContent = negMap[raw]!;
+      } else if (raw) {
+        next.textContent = `${raw}\u0338`;
+      }
       return next;
+    }
+
+    if (cmd === 'boxed') {
+      const inner = this.parseArg();
+      const box = m('mrow');
+      box.setAttribute('class', 'ai-math-boxed');
+      box.appendChild(inner);
+      return box;
+    }
+
+    if (cmd === 'overset' || cmd === 'underset') {
+      const script = this.parseArg();
+      const base = this.parseArg();
+      const el = m(cmd === 'overset' ? 'mover' : 'munder');
+      el.appendChild(base);
+      el.appendChild(script);
+      return el;
+    }
+
+    if (cmd === 'underbrace' || cmd === 'overbrace') {
+      const base = this.parseArg();
+      const el = m(cmd === 'underbrace' ? 'munder' : 'mover');
+      const brace = m('mo', cmd === 'underbrace' ? '⏟' : '⏞');
+      brace.setAttribute('stretchy', 'true');
+      el.appendChild(base);
+      el.appendChild(brace);
+      return el;
     }
 
     // Modulo
@@ -706,6 +738,56 @@ export function renderMath(latex: string, display = false): HTMLElement {
     built.set(key, node);
   }
   return node.cloneNode(true) as HTMLElement;
+}
+
+function mapVariantChar(ch: string, cmd: string): string {
+  if (cmd === 'mathbb' && Object.hasOwn(BLACKBOARD_LETTERS, ch)) return BLACKBOARD_LETTERS[ch]!;
+  const code = ch.charCodeAt(0);
+  const isUpper = code >= 65 && code <= 90;
+  const isLower = code >= 97 && code <= 122;
+  const isDigit = code >= 48 && code <= 57;
+  if (!isUpper && !isLower && !isDigit) return ch;
+  switch (cmd) {
+    case 'mathbf':
+      if (isUpper) return String.fromCodePoint(0x1d400 + (code - 65));
+      if (isLower) return String.fromCodePoint(0x1d41a + (code - 97));
+      return String.fromCodePoint(0x1d7ce + (code - 48));
+    case 'mathit':
+      if (ch === 'h') return 'ℎ';
+      if (isUpper) return String.fromCodePoint(0x1d434 + (code - 65));
+      if (isLower) return String.fromCodePoint(0x1d44e + (code - 97));
+      return ch;
+    case 'mathbb':
+      if (isUpper) return String.fromCodePoint(0x1d538 + (code - 65));
+      if (isDigit) return String.fromCodePoint(0x1d7d8 + (code - 48));
+      return ch;
+    case 'mathcal': {
+      const exc: Record<string, string> = { B: 'ℬ', E: 'ℰ', F: 'ℱ', H: 'ℋ', I: 'ℐ', L: 'ℒ', M: 'ℳ', R: 'ℛ', e: 'ℯ', g: 'ℊ', o: 'ℴ' };
+      if (Object.hasOwn(exc, ch)) return exc[ch]!;
+      if (isUpper) return String.fromCodePoint(0x1d49c + (code - 65));
+      if (isLower) return String.fromCodePoint(0x1d4b6 + (code - 97));
+      return ch;
+    }
+    case 'mathsf':
+      if (isUpper) return String.fromCodePoint(0x1d5a0 + (code - 65));
+      if (isLower) return String.fromCodePoint(0x1d5ba + (code - 97));
+      return String.fromCodePoint(0x1d7e2 + (code - 48));
+    case 'mathtt':
+      if (isUpper) return String.fromCodePoint(0x1d670 + (code - 65));
+      if (isLower) return String.fromCodePoint(0x1d68a + (code - 97));
+      return String.fromCodePoint(0x1d7f6 + (code - 48));
+    default:
+      return ch;
+  }
+}
+
+function applyMathVariantUnicode(node: Element, cmd: string): void {
+  if (node.children.length === 0) {
+    const raw = node.textContent ?? '';
+    if (raw) node.textContent = Array.from(raw).map((c) => mapVariantChar(c, cmd)).join('');
+    return;
+  }
+  for (const child of Array.from(node.children)) applyMathVariantUnicode(child, cmd);
 }
 
 function buildMath(latex: string, display: boolean): HTMLElement {

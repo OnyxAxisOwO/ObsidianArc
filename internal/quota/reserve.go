@@ -10,7 +10,9 @@ import (
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/bonus"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/database"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/group"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/wallet"
 )
 
 // ReserveFor claims one request and the turn's estimated cost against every
@@ -51,17 +53,12 @@ func (s *Service) ReserveFor(
 func (s *Service) reserve(
 	ctx context.Context, account user.User, modelID string, estimate Estimate, reset AutoReset, now time.Time,
 ) (Reservation, error) {
+	if s.exempt(account) {
+		return s.noted(ctx, Reservation{funding: &funding{unlimited: true}}), nil
+	}
 	policy, err := s.PolicyFor(ctx, nil, account)
 	if err != nil {
 		return Reservation{}, err
-	}
-	if policy.Unlimited() {
-		// Nothing was charged, so there is nothing to give back. Saying so is
-		// what stops the release from subtracting a reservation that was never
-		// taken: the counters are what the usage screen reads, and an account
-		// exempt from the limits was having its own reading wiped to zero on
-		// every turn.
-		return Reservation{}, nil
 	}
 	if estimate.Tokens < 0 {
 		estimate.Tokens = 0
@@ -69,8 +66,13 @@ func (s *Service) reserve(
 	if estimate.Credits < 0 {
 		estimate.Credits = 0
 	}
+	if estimate.CostMicros < 0 {
+		estimate.CostMicros = 0
+	}
 	// A model a pool holds alone is paid by the pool or not at all: not the
-	// windows, not the account's own bars, not a reset card.
+	// windows, not the account's own bars, not a reset card, not the wallet.
+	// Checked before policy.Unlimited() so an account without window limits
+	// cannot bypass an exclusive shared pool (exempt admins returned above).
 	if s.bonus != nil && estimate.Credits > 0 && modelID != "" {
 		only, err := s.bonus.Exclusive(ctx, modelID)
 		if err != nil {
@@ -81,14 +83,46 @@ func (s *Service) reserve(
 		}
 	}
 
+	billingMode := group.BillingQuotaOnly
+	if s.wallet != nil {
+		billingMode, _ = s.BillingFor(ctx, account)
+	}
+
+	switch billingMode {
+	case group.BillingWalletOnly:
+		return s.reserveFromWallet(ctx, account, modelID, estimate, policy, now)
+
+	case group.BillingWalletThenQuota:
+		// Only pay from the wallet when the turn actually has a positive cost;
+		// otherwise fall through to rolling quota so a zero-balance account
+		// cannot bypass request/token quota windows on free models.
+		if estimate.micros() > 0 {
+			if res, werr := s.reserveFromWallet(ctx, account, modelID, estimate, policy, now); werr == nil {
+				return res, nil
+			} else if !errors.Is(werr, wallet.ErrInsufficientBalance) {
+				return Reservation{}, werr
+			}
+		}
+		// Fall through to rolling quota when wallet balance is insufficient.
+	}
+
+	if policy.Unlimited() {
+		// Nothing was charged, so there is nothing to give back. Saying so is
+		// what stops the release from subtracting a reservation that was never
+		// taken: the counters are what the usage screen reads, and an account
+		// exempt from the limits was having its own reading wiped to zero on
+		// every turn.
+		return s.noted(ctx, Reservation{funding: &funding{unlimited: true}}), nil
+	}
+
 	res, err := s.reserveOnce(ctx, account, modelID, estimate, nil, policy, now)
 	if err == nil {
 		return res, nil
 	}
 	exceeded, ok := AsExceeded(err)
 	if !ok || exceeded.Window == WindowRPM || exceeded.Window == WindowTPM {
-		// A burst-rate refusal clears in a minute; neither a bar kept back nor a
-		// card is spent on it.
+		// A burst-rate refusal clears in a minute; neither a bar kept back, a
+		// wallet balance, nor a card is spent on it.
 		return Reservation{}, err
 	}
 	if s.bonus != nil && estimate.Credits > 0 {
@@ -99,9 +133,70 @@ func (s *Service) reserve(
 		}
 	}
 	if reset != nil {
-		return s.reserveOnce(ctx, account, modelID, estimate, reset, policy, now)
+		if rres, rerr := s.reserveOnce(ctx, account, modelID, estimate, reset, policy, now); rerr == nil {
+			return rres, nil
+		} else if !isAllowanceExceeded(rerr) {
+			return Reservation{}, rerr
+		}
+	}
+	// Coexisting quota_then_wallet fallback: when rolling quota is exhausted,
+	// seamlessly draw from the user's prepaid wallet if funded and the turn has
+	// a positive billable cost (a free model with cost 0 must never use a $0
+	// wallet to bypass request/token quota windows); if the wallet cannot cover
+	// the turn, return the original quota_exceeded error so existing quota-only
+	// UX and tests remain unchanged.
+	if billingMode == group.BillingQuotaThenWallet && s.wallet != nil && estimate.micros() > 0 {
+		if wres, werr := s.reserveFromWallet(ctx, account, modelID, estimate, policy, now); werr == nil {
+			return wres, nil
+		} else if !errors.Is(werr, wallet.ErrInsufficientBalance) {
+			return Reservation{}, werr
+		}
 	}
 	return Reservation{}, err
+}
+
+func isAllowanceExceeded(err error) bool {
+	exceeded, ok := AsExceeded(err)
+	return ok && exceeded.Window != WindowRPM && exceeded.Window != WindowTPM
+}
+
+// reserveFromWallet enforces RPM/TPM burst limits and places an atomic hold
+// against the user's prepaid wallet. Allowance windows are untouched so wallet
+// spend does not consume rolling subscription quotas.
+func (s *Service) reserveFromWallet(
+	ctx context.Context, account user.User, modelID string, estimate Estimate, policy Policy, now time.Time,
+) (Reservation, error) {
+	hold, err := s.wallet.Reserve(ctx, account.ID, modelID, estimate.micros())
+	if err != nil {
+		return Reservation{}, err
+	}
+	var generations map[Window]string
+	rateErr := s.db.Tx(ctx, func(tx *database.Tx) error {
+		if err := reserveRate(ctx, tx, policy, scopeKey(account.ID), estimate.Tokens, now); err != nil {
+			return err
+		}
+		var err error
+		generations, err = captureGenerations(ctx, tx, scopeKey(account.ID), now, 0, policy.tokenRateOn(), false)
+		return err
+	})
+	if rateErr != nil {
+		_ = s.wallet.Release(ctx, account.ID, hold.ID)
+		return Reservation{}, rateErr
+	}
+	res := Reservation{
+		at: now,
+		funding: &funding{
+			walletHoldID:  hold.ID,
+			walletUserID:  account.ID,
+			walletModelID: modelID,
+		},
+		guard:       &releaseGuard{},
+		generations: generations,
+	}
+	if policy.tokenRateOn() {
+		res.covered = estimate.Tokens
+	}
+	return s.noted(ctx, res), nil
 }
 
 // reserveFromBonus pays for a request out of the bonus rows, whole or not at

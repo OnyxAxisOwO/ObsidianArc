@@ -385,21 +385,18 @@ func (s *Service) Refresh(ctx context.Context, issuer string, app App, form url.
 
 	access := id.Secret(32)
 	refresh := id.Secret(32)
-	rotated, err := s.store.Rotate(ctx, presented, access, refresh)
+	rotated, err := s.store.Rotate(ctx, app.ID, presented, access, refresh)
 	if err != nil {
 		return Tokens{}, err
 	}
 	if rotated.AppID != app.ID {
-		// Unreachable: the pre-check above refuses a live token of another
-		// application before the spend, and a row's app_id does not change. The
-		// guard stays so that loosening the pre-check cannot issue a pair for the
-		// wrong application.
 		return Tokens{}, ErrBadToken
 	}
-	// After the rotation, so the token presented is spent either way: it
-	// stands for an account that is no longer let in, and nothing should be
-	// able to present it again.
+	// After the rotation, the presented token is spent either way. If the
+	// account may no longer be vouched for, immediately revoke the freshly
+	// issued pair so no orphaned live token remains in oauth_tokens.
 	if !s.mayBeVouched(ctx, rotated.UserID) {
+		_ = s.store.Revoke(ctx, app.ID, access)
 		return Tokens{}, ErrBadToken
 	}
 

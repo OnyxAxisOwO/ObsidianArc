@@ -443,6 +443,17 @@ export interface NotificationText {
   body: string;
 }
 
+/**
+ * One compliance or storefront disclosure item a plugin contributes to public
+ * footers and the About panel (e.g. operating entity, regulatory filings,
+ * support contact). Optional href is rendered as a link only for http(s) or mailto.
+ */
+export interface SiteDisclosure {
+  label?: string;
+  text: string;
+  href?: string;
+}
+
 /** A drawing component from the page's icon set; pass it to a spec's `icon`. */
 export type OaIcon = (props: { size?: number }) => unknown;
 
@@ -514,4 +525,6 @@ export interface ArcPlugin {
   userPanels?: UserPanelSpec[];
   /** A notice and a confirmation on the API keys screen. */
   keyIssuing?: KeyIssuingSpec;
+  /** Public footer and About panel disclosures, derived from the plugin's /api/site block. */
+  siteDisclosures?: (config: PluginConfig) => SiteDisclosure[];
 }

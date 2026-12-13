@@ -21,6 +21,7 @@
 
 import { onMounted, ref, watch } from 'vue';
 import { renderInto } from '@/chat/markdown';
+import { currentLanguage } from '@/composables/useI18n';
 
 const props = defineProps<{ text: string }>();
 
@@ -41,7 +42,7 @@ function paint(): void {
 }
 
 onMounted(paint);
-watch(() => props.text, paint);
+watch([() => props.text, currentLanguage], paint);
 
 defineExpose({ host, paint });
 </script>

@@ -208,6 +208,10 @@ func (h *Handlers) imagesGenerations(w http.ResponseWriter, r *http.Request, who
 		n = chat.MaxImagesPerRequest
 	}
 
+	if err := h.checkBeforeTurn(r.Context(), who, resolved, body.Prompt); err != nil {
+		return err
+	}
+
 	release, err := h.reserve(r.Context(), who, resolved, n)
 	if err != nil {
 		return err
@@ -257,7 +261,6 @@ func (h *Handlers) imagesGenerations(w http.ResponseWriter, r *http.Request, who
 	if len(result.Data) > n {
 		result.Data = result.Data[:n]
 	}
-	h.recordImages(r.Context(), who, resolved, requestID, startedAt, len(result.Data), nil)
 
 	resp := openAIImageResponse{
 		Created: time.Now().Unix(),
@@ -266,12 +269,11 @@ func (h *Handlers) imagesGenerations(w http.ResponseWriter, r *http.Request, who
 
 	for _, img := range result.Data {
 		b64 := img.B64JSON
-		// When the model is configured for URL-only responses, the upstream
-		// returns a signed link instead of inline bytes. Fetch and re-encode so
-		// the caller receives b64_json regardless of the upstream's format.
-		// The fetched bytes are capped to prevent a malicious or misconfigured
-		// upstream from making this server download arbitrarily large files.
-		if b64 == "" && img.URL != "" && responseFormat == "url" {
+		// Some models (including /v1/images/edits or url-only upstreams) return
+		// a signed link instead of inline bytes. Fetch and re-encode so the
+		// caller receives b64_json and never sees the upstream's own URL.
+		// GeneratedImageBytes enforces public-destination SSRF and size limits.
+		if b64 == "" && img.URL != "" {
 			data, _, fetchErr := chat.GeneratedImageBytes(r.Context(), img, ceiling)
 			if fetchErr == nil {
 				b64 = base64.StdEncoding.EncodeToString(data)
@@ -286,9 +288,11 @@ func (h *Handlers) imagesGenerations(w http.ResponseWriter, r *http.Request, who
 		})
 	}
 	if len(resp.Data) == 0 && len(result.Data) > 0 {
+		h.recordImages(r.Context(), who, resolved, requestID, startedAt, 0, errors.New("image URL fetch failed"))
 		return badRequest("response_format",
 			"The upstream model returned image URLs that this server could not fetch. Try a different model or contact the operator.")
 	}
+	h.recordImages(r.Context(), who, resolved, requestID, startedAt, len(resp.Data), nil)
 
 	reqlog.Annotate(r.Context(), reqlog.Annotation{
 		ModelID:   resolved.Model.ID,

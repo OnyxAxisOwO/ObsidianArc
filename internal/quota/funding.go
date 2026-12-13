@@ -7,14 +7,24 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/bonus"
 )
 
-// funding is what bonus bars paid of one reservation.
+// funding is what bonus bars, a prepaid wallet hold, or an unlimited exemption
+// paid of one reservation.
 type funding struct {
 	mu    sync.Mutex
 	holds []bonus.Hold
 	// Whether the windows were reserved against as well, which is when the
 	// bars covered only part.
-	windows  bool
-	released bool
+	windows       bool
+	holdsReleased bool
+	// unlimited marks a turn whose ReserveFor skipped reserveAllowance because
+	// the account has no active quota limits, so SettleTurn still counts its
+	// request in the usage summary windows.
+	unlimited bool
+	// Prepaid wallet hold when this turn is funded by wallet balance.
+	walletHoldID  string
+	walletUserID  string
+	walletModelID string
+	walletSettled bool
 }
 
 // The reservation is made when a turn is authorised and settled when it is

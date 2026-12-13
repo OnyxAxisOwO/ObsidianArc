@@ -146,14 +146,15 @@ var commands = []console.Command{
 		Name:       "plugin enable",
 		Group:      "instance",
 		Summary:    console.Text{EN: "Switch an installed plugin on", ZH: "启用已安装的插件"},
-		Usage:      "plugin enable <name>",
+		Usage:      "plugin enable <name> [--code CODE]",
 		Args:       nameArg,
-		Examples:   []string{"plugin enable <name>", "plugin enable <name> --json"},
+		Flags:      []console.Flag{codeFlag},
+		Examples:   []string{"plugin enable <name>", "plugin enable <name> --code 123456 --json"},
 		SeeAlso:    []string{"plugin disable"},
 		Permission: PermissionManage,
 		Endpoints:  []string{"POST /api/admin/plugins/{name}/enable"},
 		Run: func(_ context.Context, rt *console.Runtime) error {
-			return change(rt, "enable", nil)
+			return change(rt, "enable", map[string]any{"two_factor_code": rt.String("code")})
 		},
 	},
 	{

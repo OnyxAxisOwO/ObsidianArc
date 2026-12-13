@@ -15,6 +15,7 @@ package compat
 // chunk shape, and an error envelope of its own.
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -88,6 +89,11 @@ type anthropicInBlock struct {
 	Content      json.RawMessage       `json:"content"`
 	IsError      bool                  `json:"is_error"`
 	CacheControl *adapter.CacheControl `json:"cache_control"`
+
+	// thinking / redacted_thinking
+	Thinking  string `json:"thinking"`
+	Signature string `json:"signature"`
+	Data      string `json:"data"`
 }
 
 func (h *Handlers) messages(w http.ResponseWriter, r *http.Request, who caller) error {
@@ -110,7 +116,11 @@ func (h *Handlers) messages(w http.ResponseWriter, r *http.Request, who caller) 
 		return err
 	}
 
-	release, err := h.reserve(r.Context(), who, resolved, 1)
+	if err := h.checkBeforeTurn(r.Context(), who, resolved, extractPromptText(request)); err != nil {
+		return err
+	}
+
+	release, err := h.reserveForRequest(r.Context(), who, resolved, request)
 	if err != nil {
 		return err
 	}
@@ -383,11 +393,26 @@ func readAnthropicContent(raw json.RawMessage, inToolResult bool, pictureLimit i
 					out = append(out, adapter.Part{Kind: adapter.PartText, Text: "Image returned by tool " + block.ToolUseID + ":"}, part)
 				}
 			}
-		case "thinking", "redacted_thinking":
-			// A model's own reasoning, replayed. It is dropped rather than
-			// forwarded: it arrives with a signature this instance cannot
-			// have produced and cannot verify, and sending one upstream that
-			// does not check out fails the whole turn.
+		case "thinking":
+			// Forward signed thinking blocks so Anthropic upstreams can preserve
+			// extended thinking across multi-turn tool continuations; OpenAI
+			// adapters ignore PartThinking cleanly.
+			if !inToolResult && block.Signature != "" {
+				out = append(out, adapter.Part{
+					Kind:         adapter.PartThinking,
+					Text:         block.Thinking,
+					Signature:    block.Signature,
+					CacheControl: block.CacheControl,
+				})
+			}
+		case "redacted_thinking":
+			if !inToolResult && block.Data != "" {
+				out = append(out, adapter.Part{
+					Kind:         adapter.PartRedactedThinking,
+					RedactedData: block.Data,
+					CacheControl: block.CacheControl,
+				})
+			}
 		default:
 			return nil, anthropicBadRequest("Unsupported content block: " + block.Type + ".")
 		}
@@ -520,6 +545,9 @@ func (h *Handlers) messagesBuffered(
 		return translateUpstream(chatErr)
 	}
 	h.record(r.Context(), who, resolved, requestID, usage, startedAt, chatErr)
+	if err := h.checkAfterTurn(r.Context(), who, resolved, requestID, extractPromptText(request), combineReplyText(result.Reasoning, answer.String())); err != nil {
+		return err
+	}
 	if deliveredRefusal(result, chatErr) {
 		result.FinishReason = "refusal"
 	}
@@ -529,7 +557,7 @@ func (h *Handlers) messagesBuffered(
 		Type:         "message",
 		Role:         "assistant",
 		Model:        label,
-		Content:      anthropicContent(answer.String(), calls, requestID),
+		Content:      anthropicContent(result.ThinkingBlocks, answer.String(), calls, requestID),
 		StopReason:   anthropicStopReason(result.FinishReason, len(calls)),
 		Usage:        anthropicUsage(usage),
 		StopSequence: result.StopSequence,
@@ -551,24 +579,58 @@ func (h *Handlers) messagesStreamed(
 	startedAt := time.Now()
 	requestID := id.New()
 
-	sse, err := httpx.NewSSE(w)
-	if err != nil {
-		return internalError(err)
+	// Defer opening the SSE response until the first upstream event arrives so
+	// pre-stream provider failures (429/500/502/503) return real HTTP status
+	// codes instead of a 200 OK stream.
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
+	var (
+		sse           *httpx.SSE
+		stopHeartbeat = func() error { return nil }
+		usage         adapter.Usage
+		calls         []adapter.ToolCall
+		index         = 0
+		thinkingOpen  = false
+		textOpen      = false
+		started       = false
+		forwardThink  = resolved.Provider.Kind == adapter.KindAnthropic
+	)
+	defer func() { _ = stopHeartbeat() }()
+
+	openStream := func() error {
+		if sse != nil {
+			return nil
+		}
+		opened, err := httpx.NewSSE(w)
+		if err != nil {
+			return err
+		}
+		sse = opened
+		hbCtx, stopHB := sse.KeepAlive(streamCtx)
+		hbDone := make(chan struct{})
+		go func() {
+			select {
+			case <-hbCtx.Done():
+				cancelStream()
+			case <-hbDone:
+			}
+		}()
+		stopped := false
+		stopHeartbeat = func() error {
+			if stopped {
+				return nil
+			}
+			stopped = true
+			close(hbDone)
+			return stopHB()
+		}
+		return nil
 	}
 
-	streamCtx, stopHeartbeat := sse.KeepAlive(r.Context())
-	defer stopHeartbeat()
-	usage := adapter.Usage{}
-	var calls []adapter.ToolCall
-
-	// Which block is being written, and whether the text one was ever
-	// opened. A block is only opened when there is something to put in it,
-	// because an empty text block is one the client renders as a blank turn.
-	index := 0
-	textOpen := false
-
-	started := false
 	startMessage := func() error {
+		if err := openStream(); err != nil {
+			return err
+		}
 		if started {
 			return nil
 		}
@@ -580,6 +642,17 @@ func (h *Handlers) messagesStreamed(
 		return sse.Event("message_start", map[string]any{"type": "message_start", "message": anthropicMessage{
 			ID: messageID(requestID), Type: "message", Role: "assistant", Model: label, Content: []anthropicOutBlock{}, Usage: anthropicUsage(initial),
 		}})
+	}
+
+	closeThinking := func() {
+		if !thinkingOpen {
+			return
+		}
+		_ = sse.Event("content_block_stop", map[string]any{
+			"type": "content_block_stop", "index": index,
+		})
+		thinkingOpen = false
+		index++
 	}
 
 	closeText := func() {
@@ -594,14 +667,85 @@ func (h *Handlers) messagesStreamed(
 	}
 
 	sink := func(event adapter.Event) error {
-		if event.Type == adapter.EventUsage {
-			usage = usage.Merge(event.Usage)
-		}
-		if err := startMessage(); err != nil {
-			return err
-		}
 		switch event.Type {
+		case adapter.EventUsage:
+			usage = usage.Merge(event.Usage)
+			return nil
+
+		case adapter.EventReasoning:
+			if !forwardThink {
+				// Unsigned reasoning from non-Anthropic upstreams cannot carry a
+				// cryptographic signature and would be rejected if replayed.
+				return nil
+			}
+			if err := startMessage(); err != nil {
+				return err
+			}
+			closeText()
+			if !thinkingOpen {
+				if err := sse.Event("content_block_start", map[string]any{
+					"type": "content_block_start", "index": index,
+					"content_block": map[string]any{"type": "thinking", "thinking": ""},
+				}); err != nil {
+					return err
+				}
+				thinkingOpen = true
+			}
+			return sse.Event("content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": index,
+				"delta": map[string]any{"type": "thinking_delta", "thinking": event.Text},
+			})
+
+		case adapter.EventThinkingSignature:
+			if !forwardThink {
+				return nil
+			}
+			if err := startMessage(); err != nil {
+				return err
+			}
+			if !thinkingOpen {
+				closeText()
+				if err := sse.Event("content_block_start", map[string]any{
+					"type": "content_block_start", "index": index,
+					"content_block": map[string]any{"type": "thinking", "thinking": ""},
+				}); err != nil {
+					return err
+				}
+				thinkingOpen = true
+			}
+			return sse.Event("content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": index,
+				"delta": map[string]any{"type": "signature_delta", "signature": event.Signature},
+			})
+
+		case adapter.EventRedactedThinking:
+			if !forwardThink || event.RedactedData == "" {
+				return nil
+			}
+			if err := startMessage(); err != nil {
+				return err
+			}
+			closeThinking()
+			closeText()
+			if err := sse.Event("content_block_start", map[string]any{
+				"type": "content_block_start", "index": index,
+				"content_block": map[string]any{"type": "redacted_thinking", "data": event.RedactedData},
+			}); err != nil {
+				return err
+			}
+			if err := sse.Event("content_block_stop", map[string]any{
+				"type": "content_block_stop", "index": index,
+			}); err != nil {
+				return err
+			}
+			index++
+			return nil
+
 		case adapter.EventDelta:
+			if err := startMessage(); err != nil {
+				return err
+			}
+			closeThinking()
 			if !textOpen {
 				if err := sse.Event("content_block_start", map[string]any{
 					"type": "content_block_start", "index": index,
@@ -617,20 +761,14 @@ func (h *Handlers) messagesStreamed(
 			})
 
 		case adapter.EventToolCall:
-			// A call cannot share a block with the text before it, so
-			// whatever is open closes first.
+			if err := startMessage(); err != nil {
+				return err
+			}
+			// A call cannot share a block with the text or thinking before it.
+			closeThinking()
 			closeText()
 			calls = append(calls, event.ToolCall)
 			return streamToolUse(sse, event.ToolCall, requestID, len(calls)-1, &index)
-
-		case adapter.EventUsage:
-			usage = usage.Merge(event.Usage)
-
-		case adapter.EventReasoning:
-			// Dropped: a thinking block travels with a signature that only
-			// the model that produced it can mint, and one without is worse
-			// than none — the client replays it on the next turn and the
-			// upstream refuses the lot.
 		}
 		return nil
 	}
@@ -643,13 +781,78 @@ func (h *Handlers) messagesStreamed(
 	}
 	chatErr = messagesResultError(result, chatErr)
 	usage = usage.Merge(result.Usage)
+
+	defer func() {
+		failure := chatErr
+		if sse != nil {
+			if writeErr := sse.Err(); writeErr != nil {
+				clientGone = true
+				if failure == nil {
+					failure = writeErr
+				}
+			}
+		}
+		h.settleStream(r, who, resolved, requestID, usage, startedAt, failure, clientGone)
+	}()
+	gone := abandoned(clientGone, r, chatErr)
+
+	// If the upstream failed before any event opened the SSE stream, answer
+	// with a proper HTTP error status and JSON envelope so SDKs can retry.
+	if chatErr != nil && !deliveredRefusal(result, chatErr) && sse == nil {
+		if gone {
+			return nil
+		}
+		return translateUpstream(chatErr)
+	}
+
 	if !clientGone {
-		_ = startMessage()
+		if err := startMessage(); err != nil {
+			return internalError(err)
+		}
 	}
 
 	// A provider that could not stream answered all at once, and the answer
 	// still has to reach the client as blocks.
+	if forwardThink && len(result.ThinkingBlocks) > 0 && !thinkingOpen && !textOpen && len(calls) == 0 {
+		for _, tb := range result.ThinkingBlocks {
+			if tb.Redacted {
+				if tb.RedactedData == "" {
+					continue
+				}
+				_ = sse.Event("content_block_start", map[string]any{
+					"type": "content_block_start", "index": index,
+					"content_block": map[string]any{"type": "redacted_thinking", "data": tb.RedactedData},
+				})
+				_ = sse.Event("content_block_stop", map[string]any{
+					"type": "content_block_stop", "index": index,
+				})
+				index++
+				continue
+			}
+			_ = sse.Event("content_block_start", map[string]any{
+				"type": "content_block_start", "index": index,
+				"content_block": map[string]any{"type": "thinking", "thinking": ""},
+			})
+			if tb.Thinking != "" {
+				_ = sse.Event("content_block_delta", map[string]any{
+					"type": "content_block_delta", "index": index,
+					"delta": map[string]any{"type": "thinking_delta", "thinking": tb.Thinking},
+				})
+			}
+			if tb.Signature != "" {
+				_ = sse.Event("content_block_delta", map[string]any{
+					"type": "content_block_delta", "index": index,
+					"delta": map[string]any{"type": "signature_delta", "signature": tb.Signature},
+				})
+			}
+			_ = sse.Event("content_block_stop", map[string]any{
+				"type": "content_block_stop", "index": index,
+			})
+			index++
+		}
+	}
 	if result.Text != "" && !textOpen && len(calls) == 0 {
+		closeThinking()
 		_ = sse.Event("content_block_start", map[string]any{
 			"type": "content_block_start", "index": index,
 			"content_block": map[string]any{"type": "text", "text": ""},
@@ -661,25 +864,15 @@ func (h *Handlers) messagesStreamed(
 		})
 	}
 	if len(calls) == 0 && len(result.ToolCalls) > 0 {
+		closeThinking()
 		closeText()
 		for position, call := range result.ToolCalls {
 			calls = append(calls, call)
 			_ = streamToolUse(sse, call, requestID, position, &index)
 		}
 	}
+	closeThinking()
 	closeText()
-
-	defer func() {
-		failure := chatErr
-		if writeErr := sse.Err(); writeErr != nil {
-			clientGone = true
-			if failure == nil {
-				failure = writeErr
-			}
-		}
-		h.settleStream(r, who, resolved, requestID, usage, startedAt, failure, clientGone)
-	}()
-	gone := abandoned(clientGone, r, chatErr)
 
 	if chatErr != nil && !deliveredRefusal(result, chatErr) {
 		if gone {
@@ -691,6 +884,18 @@ func (h *Handlers) messagesStreamed(
 			"error": map[string]any{"type": anthropicErrorType(rendered.status), "message": rendered.message},
 		})
 		logFailure(r, rendered)
+		return nil
+	}
+
+	if modErr := h.checkAfterTurn(context.WithoutCancel(r.Context()), who, resolved, requestID, extractPromptText(request), combineReplyText(result.Reasoning, result.Text)); modErr != nil {
+		var rendered apiError
+		if !asAPIError(modErr, &rendered) {
+			rendered = internalError(modErr)
+		}
+		_ = sse.Event("error", map[string]any{
+			"type":  "error",
+			"error": map[string]any{"type": anthropicErrorType(rendered.status), "message": rendered.message},
+		})
 		return nil
 	}
 
@@ -763,6 +968,10 @@ type anthropicOutBlock struct {
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
 
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Data      string `json:"data,omitempty"`
+
 	ID    string          `json:"id,omitempty"`
 	Name  string          `json:"name,omitempty"`
 	Input json.RawMessage `json:"input,omitempty"`
@@ -790,8 +999,19 @@ func anthropicUsage(u adapter.Usage) *anthropicUsageBlock {
 	return block
 }
 
-func anthropicContent(text string, calls []adapter.ToolCall, requestID string) []anthropicOutBlock {
-	out := make([]anthropicOutBlock, 0, len(calls)+1)
+func anthropicContent(thinking []adapter.ThinkingBlock, text string, calls []adapter.ToolCall, requestID string) []anthropicOutBlock {
+	out := make([]anthropicOutBlock, 0, len(thinking)+len(calls)+1)
+	for _, block := range thinking {
+		if block.Redacted {
+			if block.RedactedData != "" {
+				out = append(out, anthropicOutBlock{Type: "redacted_thinking", Data: block.RedactedData})
+			}
+			continue
+		}
+		if block.Thinking != "" || block.Signature != "" {
+			out = append(out, anthropicOutBlock{Type: "thinking", Thinking: block.Thinking, Signature: block.Signature})
+		}
+	}
 	if text != "" {
 		out = append(out, anthropicOutBlock{Type: "text", Text: text})
 	}

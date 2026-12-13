@@ -270,4 +270,17 @@ fi
   || fail "make refused a plain ARCH"
 echo "Makefile ARCH guard: ok"
 
+# Built-in plugins (commerce, moderation) are reported by default and omitted
+# only when CORE_ONLY=1; arbitrary CORE_ONLY values (including multi-word "1 1")
+# are refused before any shell runs.
+(make -s -C "$root" version) >"$tmp/out" 2>&1 || fail "make version failed"
+grep -qx "plugins: commerce moderation" "$tmp/out" || fail "default make version does not report built-in plugins"
+(make -s -C "$root" version CORE_ONLY=1) >"$tmp/out" 2>&1 || fail "make version CORE_ONLY=1 failed"
+grep -qx "plugins: none" "$tmp/out" || fail "CORE_ONLY=1 did not omit built-in plugins"
+(make -s -C "$root" version CORE_ONLY=1 PLUGINS=commerce) >"$tmp/out" 2>&1 || fail "make version CORE_ONLY=1 PLUGINS=commerce failed"
+grep -qx "plugins: commerce" "$tmp/out" || fail "CORE_ONLY=1 PLUGINS=commerce did not report commerce"
+make_refuses core-only-proof version 'CORE_ONLY=$(shell touch core-only-proof)'
+make_refuses core-only-multi version 'CORE_ONLY=1 1'
+echo "Makefile built-in plugin list: ok"
+
 echo "deploy.sh plugin guard: ok"

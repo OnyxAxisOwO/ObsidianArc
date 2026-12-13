@@ -79,11 +79,18 @@ func (h *Handlers) enableTwoFactor(w http.ResponseWriter, r *http.Request) error
 	if err := httpx.DecodeJSON(w, r, &body, 4*1024); err != nil {
 		return err
 	}
+	rotate := false
+	if presented := h.service.TokenFrom(r); presented != "" && HashToken(presented) == session.ID {
+		rotate = true
+	}
 	ip, userAgent := clientOf(r, h.trust)
-	codes, updated, err := h.service.EnableTwoFactor(r.Context(), account.ID, body.CurrentPassword,
-		body.Code, session.ID, ip, userAgent)
+	codes, updated, token, err := h.service.enableTwoFactor(r.Context(), account.ID, body.CurrentPassword,
+		body.Code, session.ID, ip, userAgent, rotate)
 	if err != nil {
 		return twoFactorError(w, err)
+	}
+	if token != "" {
+		h.service.SetCookie(w, token)
 	}
 	return httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"recovery_codes": codes,

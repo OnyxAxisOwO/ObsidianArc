@@ -476,8 +476,12 @@ func lockUsage(ctx context.Context, q database.Queryer, barID, userID, day strin
 // from, and returns what it charged. force charges all of left whatever room
 // there is: a turn only the pool could pay for has nowhere else to go, and the
 // overshoot is the same one the windows take when a turn outruns its estimate.
-func (s *Store) settlePool(ctx context.Context, q database.Queryer, h Hold, left float64, released, force bool) (float64, error) {
-	p, err := s.lockPool(ctx, q, h.Pool, time.Now())
+// When releaseHold is true, the hold is refunded in the same statement as the
+// final charge so the balance never transiently exceeds its cap.
+func (s *Store) settlePool(ctx context.Context, q database.Queryer, h Hold, left float64, released, force, releaseHold bool) (float64, error) {
+	now := time.Now()
+	today := dayOf(now, s.loc())
+	p, err := s.lockPool(ctx, q, h.Pool, now)
 	if errors.Is(err, ErrNotFound) {
 		return 0, nil
 	}
@@ -491,31 +495,70 @@ func (s *Store) settlePool(ctx context.Context, q database.Queryer, h Hold, left
 	if held {
 		room += h.Amount
 	}
+	// Daily usage is evaluated against today so a turn started before midnight
+	// and settled after midnight cannot evade today's per-user daily cap.
+	sameDay := h.Day == today
 	if p.PerUserDaily > 0 {
-		used, err := lockUsage(ctx, q, h.Pool, h.User, h.Day)
+		used, err := lockUsage(ctx, q, h.Pool, h.User, today)
 		if err != nil {
 			return 0, err
 		}
 		capRoom := p.PerUserDaily - used
-		if !released {
+		if !released && sameDay {
 			capRoom += h.Amount
 		}
 		room = min(room, capRoom)
 	}
-	charge := min(left, room)
-	if force {
-		charge = left
+	charge := 0.0
+	if left > 0 {
+		charge = min(left, room)
+		if force {
+			charge = left
+		}
+		if charge < 0 {
+			charge = 0
+		}
 	}
-	if charge <= 0 {
-		return 0, nil
+	if releaseHold && held {
+		if _, err := q.Exec(ctx, `UPDATE bonus_pools SET used =
+			CASE WHEN used - ? < 0 THEN 0 ELSE used - ? END + ? WHERE bar_id = ?`,
+			h.Amount, h.Amount, charge, h.Pool); err != nil {
+			return 0, fmt.Errorf("bonus: settle pool: %w", err)
+		}
+	} else if charge > 0 {
+		if _, err := q.Exec(ctx, `UPDATE bonus_pools SET used = used + ? WHERE bar_id = ?`, charge, h.Pool); err != nil {
+			return 0, fmt.Errorf("bonus: settle pool: %w", err)
+		}
 	}
-	if _, err := q.Exec(ctx, `UPDATE bonus_pools SET used = used + ? WHERE bar_id = ?`, charge, h.Pool); err != nil {
-		return 0, fmt.Errorf("bonus: settle pool: %w", err)
-	}
-	if _, err := q.Exec(ctx, `INSERT INTO bonus_pool_usage (bar_id, user_id, day, used) VALUES (?, ?, ?, ?)
-		ON CONFLICT (bar_id, user_id, day) DO UPDATE SET used = bonus_pool_usage.used + excluded.used`,
-		h.Pool, h.User, h.Day, charge); err != nil {
-		return 0, fmt.Errorf("bonus: settle pool usage: %w", err)
+	if releaseHold {
+		if sameDay {
+			if _, err := q.Exec(ctx, `INSERT INTO bonus_pool_usage (bar_id, user_id, day, used) VALUES (?, ?, ?, ?)
+				ON CONFLICT (bar_id, user_id, day) DO UPDATE SET used =
+					CASE WHEN bonus_pool_usage.used - ? < 0 THEN 0 ELSE bonus_pool_usage.used - ? END + ?`,
+				h.Pool, h.User, today, charge, h.Amount, h.Amount, charge); err != nil {
+				return 0, fmt.Errorf("bonus: settle pool usage: %w", err)
+			}
+		} else {
+			// Refund the hold from the day it was reserved, then charge today.
+			if _, err := q.Exec(ctx, `UPDATE bonus_pool_usage SET used =
+				CASE WHEN used - ? < 0 THEN 0 ELSE used - ? END WHERE bar_id = ? AND user_id = ? AND day = ?`,
+				h.Amount, h.Amount, h.Pool, h.User, h.Day); err != nil {
+				return 0, fmt.Errorf("bonus: refund prior day pool usage: %w", err)
+			}
+			if charge > 0 {
+				if _, err := q.Exec(ctx, `INSERT INTO bonus_pool_usage (bar_id, user_id, day, used) VALUES (?, ?, ?, ?)
+					ON CONFLICT (bar_id, user_id, day) DO UPDATE SET used = bonus_pool_usage.used + excluded.used`,
+					h.Pool, h.User, today, charge); err != nil {
+					return 0, fmt.Errorf("bonus: settle pool usage: %w", err)
+				}
+			}
+		}
+	} else if charge > 0 {
+		if _, err := q.Exec(ctx, `INSERT INTO bonus_pool_usage (bar_id, user_id, day, used) VALUES (?, ?, ?, ?)
+			ON CONFLICT (bar_id, user_id, day) DO UPDATE SET used = bonus_pool_usage.used + excluded.used`,
+			h.Pool, h.User, today, charge); err != nil {
+			return 0, fmt.Errorf("bonus: settle pool usage: %w", err)
+		}
 	}
 	return charge, nil
 }

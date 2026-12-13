@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/chat"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/httpx"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/model"
 )
 
@@ -450,11 +451,108 @@ func TestReasoningOnlyMessagesOutputFailsExplicitlyInsteadOfEmptySuccess(t *test
 		if !stream && w.Code != 502 {
 			t.Fatalf("reasoning-only output silently succeeded: %d %s", w.Code, w.Body.String())
 		}
-		if stream && (!strings.Contains(w.Body.String(), "event: error") || strings.Contains(w.Body.String(), "event: message_stop")) {
-			t.Fatal(w.Body.String())
+		// With deferred SSE headers, a pre-stream failure returns HTTP 502 JSON
+		// with "type":"error" while a mid-stream failure emits SSE "event: error";
+		// neither may emit a successful message_stop.
+		if stream {
+			body := w.Body.String()
+			preStreamErr := w.Code == 502 && strings.Contains(body, `"type":"error"`)
+			midStreamErr := strings.Contains(body, "event: error")
+			if (!preStreamErr && !midStreamErr) || strings.Contains(body, "event: message_stop") {
+				t.Fatalf("status=%d body=%s", w.Code, body)
+			}
 		}
 		if records := f.turns(); len(records) != 1 || records[0].Usage.Total() != 30 || records[0].Status != chat.StatusError {
 			t.Fatal(records)
+		}
+	}
+}
+
+func TestStreamingPreStreamUpstreamErrorReturnsRealHTTPStatus(t *testing.T) {
+	for _, endpoint := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"} {
+		for _, tc := range []struct {
+			upstreamStatus int
+			wantStatus     int
+		}{
+			{429, 429},
+			{503, 502},
+		} {
+			t.Run(fmt.Sprintf("%s/%d", endpoint, tc.upstreamStatus), func(t *testing.T) {
+				f := newFixture(t)
+				f.upstream.fail(tc.upstreamStatus, `{"error":{"message":"overloaded"}}`)
+				w := f.do(t, http.MethodPost, endpoint, f.token, protocolBody(f.model.ID, endpoint, true))
+				if w.Code != tc.wantStatus {
+					t.Fatalf("status=%d want=%d content-type=%q body=%s", w.Code, tc.wantStatus, w.Header().Get("Content-Type"), w.Body.String())
+				}
+				if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+					t.Fatalf("pre-stream error emitted SSE headers: %s", w.Body.String())
+				}
+			})
+		}
+	}
+}
+
+func TestTurnHooksInspectSystemPromptAndBufferedOrStreamedOutputs(t *testing.T) {
+	for _, endpoint := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"} {
+		// 1. BeforeTurn inspects system prompt and blocks before hitting upstream.
+		t.Run("before/"+endpoint, func(t *testing.T) {
+			f := newFixture(t)
+			f.upstream.reply(answer)
+			f.handlers.BeforeTurn = func(_ context.Context, in chat.TurnHookInput) error {
+				if strings.Contains(in.Prompt, "BANNED_SYSTEM_TOKEN") {
+					return httpx.BadRequestCode("content_blocked", "blocked")
+				}
+				return nil
+			}
+			var body string
+			switch endpoint {
+			case "/v1/chat/completions":
+				body = `{"model":"` + f.model.ID + `","messages":[{"role":"system","content":"BANNED_SYSTEM_TOKEN"},{"role":"user","content":"hi"}]}`
+			case "/v1/messages":
+				body = `{"model":"` + f.model.ID + `","system":"BANNED_SYSTEM_TOKEN","messages":[{"role":"user","content":"hi"}]}`
+			case "/v1/responses":
+				body = `{"model":"` + f.model.ID + `","instructions":"BANNED_SYSTEM_TOKEN","input":"hi"}`
+			}
+			w := f.do(t, http.MethodPost, endpoint, f.token, body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			if len(f.upstream.received()) != 0 {
+				t.Fatalf("blocked request reached upstream: %v", f.upstream.received())
+			}
+		})
+
+		// 2. AfterTurn fires on both buffered and streamed replies and sees reasoning + answer.
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("after/%s/stream=%v", endpoint, stream), func(t *testing.T) {
+				f := newFixture(t)
+				if stream {
+					f.upstream.stream(
+						`{"choices":[{"delta":{"reasoning_content":"secret-thought"}}]}`,
+						`{"choices":[{"delta":{"content":"visible-answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":5}}`,
+					)
+				} else {
+					f.upstream.reply(`{"choices":[{"message":{"content":"visible-answer","reasoning_content":"secret-thought"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":5}}`)
+				}
+				var seenReply string
+				f.handlers.AfterTurn = func(_ context.Context, out chat.TurnHookOutput) error {
+					seenReply = out.Reply
+					return httpx.BadRequestCode("content_blocked", "output blocked")
+				}
+				w := f.do(t, http.MethodPost, endpoint, f.token, protocolBody(f.model.ID, endpoint, stream))
+				if !strings.Contains(seenReply, "secret-thought") || !strings.Contains(seenReply, "visible-answer") {
+					t.Fatalf("AfterTurn saw %q, want both reasoning and answer", seenReply)
+				}
+				if !stream && w.Code != http.StatusBadRequest {
+					t.Fatalf("buffered AfterTurn block returned %d (%s), want 400", w.Code, w.Body.String())
+				}
+				if stream {
+					raw := w.Body.String()
+					if !strings.Contains(raw, "output blocked") || strings.Contains(raw, "event: message_stop") {
+						t.Fatalf("streamed AfterTurn block missing error event or emitted message_stop: %s", raw)
+					}
+				}
+			})
 		}
 	}
 }

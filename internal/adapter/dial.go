@@ -40,6 +40,14 @@ var cloudMetadata = []netip.Addr{
 // multicast group, the unspecified address (Linux answers a connection to
 // 0.0.0.0 as a connection to the local host), and the cloud metadata services,
 // which hand their credentials to whoever asks.
+// RefuseDestination is the outbound dialer Control hook shared by provider,
+// search, and backup transports: it blocks link-local, multicast, unspecified,
+// and cloud metadata addresses while allowing operator-configured LAN/loopback
+// services.
+func RefuseDestination(network, address string, raw syscall.RawConn) error {
+	return refuseDestination(network, address, raw)
+}
+
 func refuseDestination(_, address string, _ syscall.RawConn) error {
 	addrPort, err := netip.ParseAddrPort(address)
 	if err != nil {
@@ -63,6 +71,19 @@ func refusalReason(address netip.Addr) string {
 	// satisfy IsUnspecified. The bit-level predicates read the address itself
 	// and were never affected.
 	address = address.Unmap().WithZone("")
+	if address.IsUnspecified() {
+		return "an unspecified address"
+	}
+	// Guard secondary IPv6 transition prefixes matching imagefetch.go so
+	// provider, search, backup, and plugin dials cannot tunnel into
+	// link-local or metadata endpoints via RFC 8215 local NAT64, deprecated
+	// IPv4-compatible (excluding ::1 loopback), IPv4-translated, or Teredo.
+	if nat64LocalPrefix.Contains(address) ||
+		ipv4TransPrefix.Contains(address) ||
+		teredoPrefix.Contains(address) ||
+		(ipv4CompatPrefix.Contains(address) && !address.IsLoopback()) {
+		return "a reserved transition address"
+	}
 	if embedded, ok := EmbeddedIPv4(address); ok {
 		address = embedded
 	}
@@ -92,12 +113,17 @@ func IsCloudMetadata(address netip.Addr) bool {
 // recognise; a 6to4 address carries its IPv4 relay endpoint the same way. The
 // gateway goes to the embedded address, so that is the one to judge.
 var (
-	nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
-	sixToFour   = netip.MustParsePrefix("2002::/16")
+	nat64Prefix      = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalPrefix = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFour        = netip.MustParsePrefix("2002::/16")
+	ipv4CompatPrefix = netip.MustParsePrefix("::/96")
+	ipv4TransPrefix  = netip.MustParsePrefix("::ffff:0:0:0/96")
+	teredoPrefix     = netip.MustParsePrefix("2001::/32")
 )
 
-// EmbeddedIPv4 returns the IPv4 address a NAT64 or 6to4 address carries, and
-// whether the address is one of those at all.
+// EmbeddedIPv4 returns the IPv4 address a NAT64, 6to4, IPv4-translated,
+// IPv4-compatible, or Teredo address carries, and whether the address is one of
+// those transition forms.
 //
 // One function for every outbound check — provider calls here, picture
 // fetches in internal/chat, a plugin's fetches in internal/plugin — because
@@ -105,12 +131,24 @@ var (
 // What each check then refuses stays its own; the picture fetch also refuses
 // private ranges that a provider on the LAN must be able to use.
 func EmbeddedIPv4(address netip.Addr) (netip.Addr, bool) {
+	// Strip IPv6 zone before prefix matching: netip.Prefix.Contains returns
+	// false for any zoned address, which would let a zoned transition literal
+	// slip past every caller.
+	address = address.WithZone("")
+	if !address.Is6() {
+		return netip.Addr{}, false
+	}
 	raw := address.As16()
 	switch {
-	case nat64Prefix.Contains(address):
+	case nat64Prefix.Contains(address), ipv4TransPrefix.Contains(address):
+		return netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]}), true
+	case ipv4CompatPrefix.Contains(address) && !address.IsUnspecified() && !address.IsLoopback():
 		return netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]}), true
 	case sixToFour.Contains(address):
 		return netip.AddrFrom4([4]byte{raw[2], raw[3], raw[4], raw[5]}), true
+	case teredoPrefix.Contains(address):
+		// RFC 4380 stores the client IPv4 address bitwise-inverted in the last 32 bits.
+		return netip.AddrFrom4([4]byte{^raw[12], ^raw[13], ^raw[14], ^raw[15]}), true
 	}
 	return netip.Addr{}, false
 }

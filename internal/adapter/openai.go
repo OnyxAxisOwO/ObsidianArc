@@ -119,10 +119,14 @@ func (a openAIAdapter) buildBody(p Provider, req ChatRequest) (map[string]any, b
 		maxTokens = req.Model.MaxOutputTokens
 	}
 	if maxTokens > 0 {
-		// max_tokens rather than max_completion_tokens: the newer field is
-		// not understood by most compatible servers, and the older one is
-		// still accepted by the ones that prefer it.
-		body["max_tokens"] = maxTokens
+		// OpenAI o-series and GPT-5 models reject max_tokens and require
+		// max_completion_tokens; other OpenAI-compatible servers still expect
+		// max_tokens.
+		if usesMaxCompletionTokens(req.Model.ModelID) {
+			body["max_completion_tokens"] = maxTokens
+		} else {
+			body["max_tokens"] = maxTokens
+		}
 	}
 
 	if req.Reasoning.Enabled && req.Model.SupportsReasoning {
@@ -152,9 +156,29 @@ func (a openAIAdapter) buildBody(p Provider, req ChatRequest) (map[string]any, b
 	}
 
 	for key, value := range req.Extra {
+		// Explicit null in request_override removes a default adapter field.
+		if value == nil {
+			delete(body, key)
+			continue
+		}
 		body[key] = value
 	}
 	return body, carriedImages
+}
+
+// usesMaxCompletionTokens reports whether an OpenAI model rejects legacy
+// max_tokens in favor of max_completion_tokens.
+func usesMaxCompletionTokens(modelID string) bool {
+	name := strings.ToLower(strings.TrimSpace(modelID))
+	if slash := strings.LastIndex(name, "/"); slash >= 0 {
+		name = name[slash+1:]
+	}
+	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5"} {
+		if name == prefix || strings.HasPrefix(name, prefix+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 func openAITools(tools []Tool) []map[string]any {
@@ -268,7 +292,16 @@ func (openAIAdapter) buildMessages(req ChatRequest) ([]openAIMessage, bool) {
 					parts = append(parts, openAITextPart{Type: "text", Text: part.Text, CacheControl: part.CacheControl})
 				case PartImage:
 					if req.Model.SupportsImages && len(part.Data) > 0 {
-						parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:" + part.MediaType + ";base64," + base64.StdEncoding.EncodeToString(part.Data)}, "cache_control": part.CacheControl})
+						block := map[string]any{
+							"type":      "image_url",
+							"image_url": map[string]any{"url": "data:" + part.MediaType + ";base64," + base64.StdEncoding.EncodeToString(part.Data)},
+						}
+						// Never emit a literal null cache_control on untagged images.
+						if part.CacheControl != nil {
+							block["cache_control"] = part.CacheControl
+						}
+						parts = append(parts, block)
+						carriedImages = true
 					}
 				}
 			}
@@ -368,7 +401,7 @@ func (a openAIAdapter) Chat(ctx context.Context, client *http.Client, p Provider
 		result.StreamFallbackReason = "the endpoint answered with " +
 			fallbackContentType(response.Header.Get("Content-Type")) + " instead of an event stream"
 		if err := emitAll(sink, result); err != nil {
-			return Result{}, err
+			return result, err
 		}
 		return result, nil
 	}
@@ -432,12 +465,25 @@ type openAIUsage struct {
 	PromptTokens        int  `json:"prompt_tokens"`
 	CompletionTokens    int  `json:"completion_tokens"`
 	PromptTokensDetails struct {
-		CachedTokens     int `json:"cached_tokens"`
-		CacheWriteTokens int `json:"cache_write_tokens"`
+		CachedTokens        int `json:"cached_tokens"`
+		CacheWriteTokens    int `json:"cache_write_tokens"`
+		CacheCreationTokens int `json:"cache_creation_tokens"`
 	} `json:"prompt_tokens_details"`
+	// Responses-API / proxy dialects may report input_tokens_details instead.
+	InputTokensDetails struct {
+		CachedTokens        int `json:"cached_tokens"`
+		CacheWriteTokens    int `json:"cache_write_tokens"`
+		CacheCreationTokens int `json:"cache_creation_tokens"`
+	} `json:"input_tokens_details"`
 	// DeepSeek uses these instead of prompt_tokens_details.
 	PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens"`
 	PromptCacheMissTokens int `json:"prompt_cache_miss_tokens"`
+	// Gemini OpenAI-compatible proxies may expose cached_content_token_count.
+	CachedContentTokenCount int `json:"cached_content_token_count"`
+	// OpenAI-compatible proxies (OpenRouter, Anthropic relays) often surface
+	// top-level cache read/write counts alongside prompt_tokens.
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	// Where the reasoning cost is reported, when it is reported separately.
 	CompletionTokensDetails struct {
 		ReasoningTokens int `json:"reasoning_tokens"`
@@ -447,8 +493,26 @@ type openAIUsage struct {
 func (u openAIUsage) toUsage() Usage {
 	completion := max(0, u.CompletionTokens)
 	reasoning := max(0, u.CompletionTokensDetails.ReasoningTokens)
-	cached := max(0, max(u.PromptTokensDetails.CachedTokens, u.PromptCacheHitTokens))
+	cached := max(0, max(u.PromptTokensDetails.CachedTokens,
+		max(u.InputTokensDetails.CachedTokens,
+			max(u.PromptCacheHitTokens, max(u.CacheReadInputTokens, u.CachedContentTokenCount)))))
+	cacheWrite := max(0, max(u.PromptTokensDetails.CacheWriteTokens,
+		max(u.PromptTokensDetails.CacheCreationTokens,
+			max(u.InputTokensDetails.CacheWriteTokens,
+				max(u.InputTokensDetails.CacheCreationTokens, u.CacheCreationInputTokens)))))
 	input := max(0, max(u.PromptTokens, u.PromptCacheHitTokens+u.PromptCacheMissTokens))
+	if input < cached+cacheWrite {
+		// Additive proxy dialect where prompt_tokens excludes cached/created tokens.
+		input = max(0, u.PromptTokens) + cached + cacheWrite
+	} else if u.TotalTokens != nil && (cached > 0 || cacheWrite > 0) {
+		// Detect additive proxies even when prompt_tokens >= cached+cacheWrite
+		// using total_tokens when it equals uncached + cached + cacheWrite + completion.
+		total := max(0, *u.TotalTokens)
+		if total == max(0, u.PromptTokens)+cached+cacheWrite+completion ||
+			(reasoning > 0 && total == max(0, u.PromptTokens)+cached+cacheWrite+completion+reasoning) {
+			input = max(0, u.PromptTokens) + cached + cacheWrite
+		}
+	}
 	// Standard OpenAI counts reasoning inside completion. Some compatible
 	// endpoints report a separate count: their total (or reasoning exceeding
 	// completion when total is absent) identifies that additive dialect.
@@ -467,7 +531,15 @@ func (u openAIUsage) toUsage() Usage {
 		output -= reasoning
 	}
 	zero := u.TotalTokens != nil && *u.TotalTokens == 0 && input+completion+reasoning == 0
-	return Usage{InputTokens: input, OutputTokens: output, ReasoningTokens: reasoning, CacheReadTokens: min(cached, input), CacheCreationTokens: min(max(0, u.PromptTokensDetails.CacheWriteTokens), max(0, input-cached)), inputReported: input > 0 || zero, outputReported: completion > 0 || zero}
+	return Usage{
+		InputTokens:         input,
+		OutputTokens:        output,
+		ReasoningTokens:     reasoning,
+		CacheReadTokens:     min(cached, input),
+		CacheCreationTokens: min(cacheWrite, max(0, input-cached)),
+		inputReported:       input > 0 || zero,
+		outputReported:      completion > 0 || zero,
+	}
 }
 
 type openAIStreamChunk struct {
@@ -1258,7 +1330,26 @@ func fallbackContentType(value string) string {
 // streaming path is the only path and a fallback needs no separate handling
 // upstream.
 func emitAll(sink Sink, result Result) error {
-	if result.Reasoning != "" {
+	if len(result.ThinkingBlocks) > 0 {
+		for _, block := range result.ThinkingBlocks {
+			if block.Redacted {
+				if err := sink(Event{Type: EventRedactedThinking, RedactedData: block.RedactedData}); err != nil {
+					return err
+				}
+				continue
+			}
+			if block.Thinking != "" {
+				if err := sink(Event{Type: EventReasoning, Text: block.Thinking}); err != nil {
+					return err
+				}
+			}
+			if block.Signature != "" {
+				if err := sink(Event{Type: EventThinkingSignature, Signature: block.Signature}); err != nil {
+					return err
+				}
+			}
+		}
+	} else if result.Reasoning != "" {
 		if err := sink(Event{Type: EventReasoning, Text: result.Reasoning}); err != nil {
 			return err
 		}

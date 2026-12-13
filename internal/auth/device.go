@@ -272,6 +272,7 @@ func (s *Service) newDeviceEvent(ctx context.Context, account user.User, ip, ua 
 func (s *Service) newDeviceMailWanted(account user.User) bool {
 	return s.settings.Bool(settings.NewDeviceEmail) &&
 		s.mailer != nil && s.mailer.Configured() &&
+		account.EmailVerified &&
 		strings.TrimSpace(account.Email) != ""
 }
 

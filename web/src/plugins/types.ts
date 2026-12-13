@@ -461,6 +461,17 @@ export interface NotificationText {
 }
 
 /**
+ * One compliance or storefront disclosure item a plugin contributes to public
+ * footers and the About panel (e.g. operating entity, regulatory filings,
+ * support contact). Optional href is rendered as a link only for http(s) or mailto.
+ */
+export interface SiteDisclosure {
+  label?: string;
+  text: string;
+  href?: string;
+}
+
+/**
  * What the page lends a plugin that arrived as a package, when it calls the
  * default export of its web/ui.js. A compiled-in plugin imports what it needs;
  * a package cannot, because it is a file the page fetches at run time, so this
@@ -512,4 +523,6 @@ export interface ArcPlugin {
   userPanels?: UserPanelSpec[];
   /** A notice and a confirmation on the API keys screen. */
   keyIssuing?: KeyIssuingSpec;
+  /** Public footer and About panel disclosures, derived from the plugin's /api/site block. */
+  siteDisclosures?: (config: PluginConfig) => SiteDisclosure[];
 }

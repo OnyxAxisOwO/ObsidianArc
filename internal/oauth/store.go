@@ -160,6 +160,15 @@ func (s *Store) Unlink(ctx context.Context, q database.Queryer, userID, provider
 	return affected > 0, nil
 }
 
+// IsStateSpent reports whether nonce has already been recorded in oauth_states.
+func (s *Store) IsStateSpent(ctx context.Context, q database.Queryer, nonce string) (bool, error) {
+	var count int
+	if err := s.queryer(q).QueryRow(ctx, `SELECT COUNT(*) FROM oauth_states WHERE nonce = ?`, nonce).Scan(&count); err != nil {
+		return false, fmt.Errorf("oauth: check spent state: %w", err)
+	}
+	return count > 0, nil
+}
+
 // SpendState records that a sign-in state has come back, and reports whether
 // this call was the first to say so.
 //

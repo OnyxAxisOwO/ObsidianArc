@@ -847,4 +847,110 @@ func init() {
 			return rt.confirm(Text{EN: "deleted.", ZH: "已删除。"})
 		},
 	})
+
+	registerCommand(Command{
+		Name:    "user wallet",
+		Group:   "accounts",
+		Summary: Text{EN: "Show an account's prepaid wallet and ledger", ZH: "查看账户的预付费钱包与流水"},
+		Usage:   "user wallet <id|username> [--limit N]",
+		Args:    []Arg{{Name: "id|username", Hint: Text{EN: "account id or username", ZH: "账户 id 或用户名"}, Required: true}},
+		Flags: []Flag{
+			{Name: "--limit", Hint: Text{EN: "number of ledger rows, default 20", ZH: "流水条数，默认 20"}, Value: "N", Default: "20"},
+		},
+		Examples:   []string{"user wallet alice", "user wallet alice --limit 50 --json"},
+		Permission: "users",
+		Endpoints:  []string{"GET /api/admin/users/{id}/wallet"},
+		Run: func(_ context.Context, rt *Runtime) error {
+			ref, err := requireRef(rt, "account id or username")
+			if err != nil {
+				return err
+			}
+			uid, err := resolveUserRef(rt, ref)
+			if err != nil {
+				return err
+			}
+			q := url.Values{}
+			q.Set("limit", strconv.Itoa(rt.IntOr("limit", 20)))
+			data, _, err := rt.Call(http.MethodGet, "/api/admin/users/"+url.PathEscape(uid)+"/wallet?"+q.Encode(), nil)
+			if err != nil {
+				return err
+			}
+			m := asMap(data)
+			w := asMap(m["wallet"])
+			if err := rt.Fields([][2]string{
+				{"balance", fmt.Sprintf("%.6f", asNum(w["balance"]))},
+				{"available", fmt.Sprintf("%.6f", asNum(w["available"]))},
+				{"reserved_micros", formatNumber(asNum(w["reserved_micros"]))},
+			}); err != nil {
+				return err
+			}
+			if rt.effectiveJSON() {
+				return nil
+			}
+			var rows [][]string
+			for _, raw := range asSlice(m["entries"]) {
+				e := asMap(raw)
+				rows = append(rows, []string{
+					formatMS(e["created_at"]),
+					asStr(e["kind"]),
+					fmt.Sprintf("%+.6f", asNum(e["delta"])),
+					fmt.Sprintf("%.6f", asNum(e["balance"])),
+					asStr(e["note"]),
+				})
+			}
+			fmt.Fprintln(rt.Out)
+			RenderTable(rt.Out, rt.Session.Width, rt.Session.Colour,
+				[]string{"time", "kind", "delta", "balance", "note"}, rows)
+			return nil
+		},
+	})
+
+	registerCommand(Command{
+		Name:    "user wallet adjust",
+		Group:   "accounts",
+		Summary: Text{EN: "Credit or debit an account's prepaid wallet", ZH: "调增或调减账户预付费钱包余额"},
+		Usage:   "user wallet adjust <id|username> --delta AMOUNT [--note TEXT] [--allow-negative]",
+		Args:    []Arg{{Name: "id|username", Hint: Text{EN: "account id or username", ZH: "账户 id 或用户名"}, Required: true}},
+		Flags: []Flag{
+			{Name: "--delta", Hint: Text{EN: "signed amount to add or subtract", ZH: "增减金额（正数为充值，负数为扣减）"}, Value: "AMOUNT"},
+			{Name: "--note", Hint: Text{EN: "audit note stored on the ledger row", ZH: "记入流水的备注"}, Value: "TEXT"},
+			{Name: "--allow-negative", Hint: Text{EN: "allow deductions to bring balance below zero", ZH: "允许扣减至负余额"}},
+		},
+		Examples:    []string{"user wallet adjust alice --delta 10 --note \"promo\" --yes", "user wallet adjust alice --delta -5 --note \"refund\" --yes"},
+		Destructive: true,
+		Permission:  "users",
+		Endpoints:   []string{"POST /api/admin/users/{id}/wallet/adjust"},
+		Run: func(_ context.Context, rt *Runtime) error {
+			ref, err := requireRef(rt, "account id or username")
+			if err != nil {
+				return err
+			}
+			uid, err := resolveUserRef(rt, ref)
+			if err != nil {
+				return err
+			}
+			deltaStr := strings.TrimSpace(rt.String("delta"))
+			if deltaStr == "" {
+				return rt.Fail(Text{EN: "--delta is required", ZH: "需要 --delta"})
+			}
+			delta, err := strconv.ParseFloat(deltaStr, 64)
+			if err != nil || delta == 0 {
+				return rt.Fail(Text{EN: "--delta must be a non-zero number", ZH: "--delta 必须是非零数字"})
+			}
+			body := map[string]any{
+				"delta":          delta,
+				"note":           rt.String("note"),
+				"allow_negative": rt.Bool("allow-negative"),
+			}
+			data, _, err := rt.Call(http.MethodPost, "/api/admin/users/"+url.PathEscape(uid)+"/wallet/adjust", body)
+			if err != nil {
+				return err
+			}
+			w := asMap(asMap(data)["wallet"])
+			return rt.Fields([][2]string{
+				{"balance", fmt.Sprintf("%.6f", asNum(w["balance"]))},
+				{"available", fmt.Sprintf("%.6f", asNum(w["available"]))},
+			})
+		},
+	})
 }

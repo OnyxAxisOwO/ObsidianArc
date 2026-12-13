@@ -40,10 +40,7 @@ func replaceTitle(index []byte, title string) []byte {
 // the same neutral default the interface's own theme picker starts from — so
 // this only ever finds a value to replace.
 func replaceThemeColor(index []byte, color string) []byte {
-	// Not escaped: callers only ever pass a value settings.ValidHexColor has
-	// already accepted, which is `#` and six hex digits — none of them
-	// meaningful to an HTML attribute parser.
-	return replaceBetween(index, `<meta name="theme-color" content="`, `"`, color)
+	return replaceBetween(index, `<meta name="theme-color" content="`, `"`, html.EscapeString(color))
 }
 
 // replaceFavicon swaps the shell's <link rel="icon"> href value for the

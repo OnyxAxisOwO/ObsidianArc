@@ -13,12 +13,25 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/id"
 )
 
+// PolicyExtensions carries optional CSP / Permissions-Policy widenings requested
+// by enabled plugins (such as payment checkout iframes or gateway redirects).
+// When zero, the strict core policy is unchanged.
+type PolicyExtensions struct {
+	FrameOrigins []string
+	FormActions  []string
+	AllowPayment bool
+}
+
 // cspCache holds the last policy this middleware assembled, with the inputs
 // that produced it. See SecurityHeaders.
 type cspCache struct {
-	challenge bool
-	extra     string
-	policy    string
+	challenge    bool
+	extra        string
+	frameExtra   string
+	formExtra    string
+	allowPayment bool
+	policy       string
+	permissions  string
 }
 
 // originRE is a scheme, a host that names one machine and an optional port:
@@ -108,6 +121,21 @@ func Committed(w http.ResponseWriter) bool {
 	}
 }
 
+// validRequestID rejects empty, oversized, or control-character-bearing IDs
+// (CR/LF/NUL/ESC/DEL) that could forge log entries or split headers, while
+// preserving printable trace IDs and non-ASCII bytes for downstream cleaners.
+func validRequestID(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // RequestID gives every request an identifier, honouring one supplied by a
 // proxy so a trace survives the hop. It is echoed in the response header and
 // in every log line for the request.
@@ -115,7 +143,7 @@ func RequestID() Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			value := r.Header.Get("X-Request-Id")
-			if value == "" || len(value) > 64 {
+			if !validRequestID(value) {
 				value = id.New()
 			}
 			w.Header().Set("X-Request-Id", value)
@@ -208,7 +236,7 @@ const avatarImageSources = "https://gravatar.com/avatar/ https://www.gravatar.co
 //
 // hashList is the script digests joined with a leading space, or empty. dev
 // replaces the production script rules, so hashList is not consulted then.
-func cspPolicy(dev bool, hashList string, challenge bool, extra string) string {
+func cspPolicy(dev bool, hashList string, challenge bool, extra, frameExtra, formExtra string) string {
 	script := "script-src 'self'"
 	connect := "connect-src 'self'"
 	img := "img-src 'self' data: blob:"
@@ -228,6 +256,13 @@ func cspPolicy(dev bool, hashList string, challenge bool, extra string) string {
 		// a page background drawn in a frame from this origin must not
 		// vanish the moment a challenge is switched on.
 		frame = "frame-src 'self' " + challengeOrigin
+	}
+	if frameExtra != "" {
+		if frame == "" {
+			frame = "frame-src 'self' " + frameExtra
+		} else {
+			frame += " " + frameExtra
+		}
 	}
 	if extra != "" {
 		script += " " + extra
@@ -249,9 +284,13 @@ func cspPolicy(dev bool, hashList string, challenge bool, extra string) string {
 	if frame != "" {
 		parts = append(parts, frame)
 	}
+	formAction := "form-action 'self'"
+	if formExtra != "" {
+		formAction += " " + formExtra
+	}
 	parts = append(parts,
 		"base-uri 'none'",
-		"form-action 'self'",
+		formAction,
 		"frame-ancestors 'none'",
 		"object-src 'none'",
 	)
@@ -286,20 +325,25 @@ func cspPolicy(dev bool, hashList string, challenge bool, extra string) string {
 // means never; the same is true of origins, which reports the scheme and host
 // of every in-page service currently in use, or nothing.
 func SecurityHeaders(dev bool, scriptHashes []string, challenging func() bool, origins func() []string) Middleware {
+	return SecurityHeadersWithPolicy(dev, scriptHashes, challenging, origins, nil)
+}
+
+// SecurityHeadersWithPolicy extends SecurityHeaders with dynamic plugin policy
+// extensions (frame-src, form-action, payment Permissions-Policy) that remain
+// strictly closed whenever no enabled plugin asks for them.
+func SecurityHeadersWithPolicy(
+	dev bool,
+	scriptHashes []string,
+	challenging func() bool,
+	origins func() []string,
+	ext func() PolicyExtensions,
+) Middleware {
 	// The digests joined once; the policy below is the only consumer.
 	hashList := ""
 	if len(scriptHashes) > 0 {
 		hashList = " " + strings.Join(scriptHashes, " ")
 	}
 
-	// The policy is a function of two inputs, and the last one assembled is
-	// reused while both still match, since assembling it is most of the work
-	// this middleware does per request. The origins are read on every request
-	// because the set can change at any time, so joinOrigins still runs each
-	// time; only the assembly is saved. The store starts empty rather than with
-	// a zero cspCache, which would match a request that has neither input and
-	// send an empty policy. A racy store is harmless: two requests computing the
-	// same policy store the same thing.
 	var memo atomic.Pointer[cspCache]
 
 	return func(next http.Handler) http.Handler {
@@ -309,13 +353,41 @@ func SecurityHeaders(dev bool, scriptHashes []string, challenging func() bool, o
 			if origins != nil {
 				extra = joinOrigins(origins())
 			}
+			frameExtra, formExtra := "", ""
+			allowPayment := false
+			if ext != nil {
+				pe := ext()
+				frameExtra = joinOrigins(pe.FrameOrigins)
+				formExtra = joinOrigins(pe.FormActions)
+				allowPayment = pe.AllowPayment
+			}
 
 			active := ""
-			if got := memo.Load(); got != nil && got.challenge == challenge && got.extra == extra {
+			perms := ""
+			if got := memo.Load(); got != nil &&
+				got.challenge == challenge &&
+				got.extra == extra &&
+				got.frameExtra == frameExtra &&
+				got.formExtra == formExtra &&
+				got.allowPayment == allowPayment {
 				active = got.policy
+				perms = got.permissions
 			} else {
-				active = cspPolicy(dev, hashList, challenge, extra)
-				memo.Store(&cspCache{challenge: challenge, extra: extra, policy: active})
+				active = cspPolicy(dev, hashList, challenge, extra, frameExtra, formExtra)
+				if allowPayment {
+					perms = "camera=(), microphone=(), geolocation=(), payment=(self)"
+				} else {
+					perms = "camera=(), microphone=(), geolocation=(), payment=()"
+				}
+				memo.Store(&cspCache{
+					challenge:    challenge,
+					extra:        extra,
+					frameExtra:   frameExtra,
+					formExtra:    formExtra,
+					allowPayment: allowPayment,
+					policy:       active,
+					permissions:  perms,
+				})
 			}
 
 			header := w.Header()
@@ -326,7 +398,7 @@ func SecurityHeaders(dev bool, scriptHashes []string, challenging func() bool, o
 			// same-origin asset or API request.
 			header.Set("Referrer-Policy", "no-referrer")
 			header.Set("X-Frame-Options", "DENY")
-			header.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+			header.Set("Permissions-Policy", perms)
 			// Cookie-authenticated GET responses are not protected by the
 			// Authorization-header cache rules. Make the default safe for
 			// conversations, account details, admin data, and generated output.
@@ -349,7 +421,7 @@ func SecurityHeaders(dev bool, scriptHashes []string, challenging func() bool, o
 // The operator's allowlist is consulted first, then Sec-Fetch-Site, because
 // every current browser sends that header and page script cannot set it.
 // Origin is the fallback for clients that send no Sec-Fetch-Site.
-func SameOrigin(allowed []string) Middleware {
+func SameOrigin(allowed []string, trust ProxyTrust) Middleware {
 	permitted := map[string]bool{}
 	for _, origin := range allowed {
 		permitted[strings.ToLower(strings.TrimRight(origin, "/"))] = true
@@ -359,6 +431,13 @@ func SameOrigin(allowed []string) Middleware {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.Method {
 			case http.MethodGet, http.MethodHead, http.MethodOptions:
+				next.ServeHTTP(w, r)
+				return
+			}
+			// OAuth 2.0 / OIDC token and revocation endpoints are authenticated
+			// by client credentials or PKCE codes rather than browser session
+			// cookies, so cross-origin public SPAs must be allowed to reach them.
+			if r.URL.Path == "/oauth/token" || r.URL.Path == "/oauth/revoke" {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -390,7 +469,11 @@ func SameOrigin(allowed []string) Middleware {
 				return
 			}
 			parsed, err := url.Parse(origin)
-			if err != nil || !strings.EqualFold(parsed.Host, r.Host) {
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || !strings.EqualFold(parsed.Host, r.Host) {
+				WriteError(w, r, Forbidden("Request origin is not allowed."))
+				return
+			}
+			if ClientScheme(r, trust) == "https" && parsed.Scheme != "https" {
 				WriteError(w, r, Forbidden("Request origin is not allowed."))
 				return
 			}

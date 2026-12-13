@@ -112,6 +112,11 @@ func (c *Checker) Run(ctx context.Context, policy Policy) {
 		if !record.Enabled && !record.AutoDisabled {
 			continue
 		}
+		// Image-only models do not serve chat completions; sending a synthetic
+		// chat "ping" would falsely mark them down and trigger auto-disable.
+		if record.SupportsImageGen && !record.SupportsChatImageGen {
+			continue
+		}
 
 		samples, err := c.Store.Samples(ctx, record.ID, since, max(sweepSampleLimit, policy.DisableAfter))
 		if err != nil {

@@ -27,6 +27,7 @@ import OaThemeToggle from '@/components/OaThemeToggle.vue';
 import { t } from '@/composables/useI18n';
 import { apiFailureText } from '@/lib/api-error-text';
 import { IconSend, IconSpark } from '@/icons';
+import { pluginDisclosures } from '@/plugins/registry';
 import { siteInfo } from '@/stores/session';
 import SafeIntro from './SafeIntro.vue';
 
@@ -47,6 +48,7 @@ interface Turn {
 
 const router = useRouter();
 const site = computed(() => siteInfo.value);
+const disclosures = computed(() => pluginDisclosures());
 const landing = computed(() =>
   site.value.landing ?? { mode: 'login' as const, intro: '', trial: false, trial_turns: 0 });
 
@@ -220,5 +222,18 @@ async function ask(): Promise<void> {
         </div>
       </div>
     </div>
+
+    <footer v-if="disclosures.length" class="oa-landing-foot">
+      <template v-for="(item, idx) in disclosures" :key="`${idx}:${item.text}`">
+        <span v-if="idx > 0" aria-hidden="true">·</span>
+        <a
+          v-if="item.href"
+          :href="item.href"
+          :target="/^https?:/i.test(item.href) ? '_blank' : undefined"
+          :rel="/^https?:/i.test(item.href) ? 'noopener noreferrer' : undefined"
+        >{{ item.text }}</a>
+        <span v-else>{{ item.text }}</span>
+      </template>
+    </footer>
   </div>
 </template>

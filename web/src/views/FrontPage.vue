@@ -44,12 +44,14 @@ import {
   IconArrowUpRight, IconChart, IconChevronRight, IconCpu, IconGithub, IconKey,
   IconLayers, IconMessage, IconServer, IconShield, IconSpark, IconTerminal,
 } from '@/icons';
+import { pluginDisclosures } from '@/plugins/registry';
 import { siteInfo } from '@/stores/session';
 
 const DOCS_URL = 'https://obsidianarc.pages.dev';
 
 const router = useRouter();
 const site = computed(() => siteInfo.value);
+const disclosures = computed(() => pluginDisclosures());
 
 // The sign-up call to action, the same button under the headline and on the
 // closing card. The header's is lighter on purpose and stays in the template.
@@ -589,6 +591,18 @@ useEventListener(page, 'scroll', onScroll, { passive: true });
           <IconGithub :size="14" />{{ t('frontSource') }}
         </a>
       </footer>
+      <div v-if="disclosures.length" class="oa-front-foot-legal">
+        <template v-for="(item, idx) in disclosures" :key="`${idx}:${item.text}`">
+          <span v-if="idx > 0" aria-hidden="true">·</span>
+          <a
+            v-if="item.href"
+            :href="item.href"
+            :target="/^https?:/i.test(item.href) ? '_blank' : undefined"
+            :rel="/^https?:/i.test(item.href) ? 'noopener noreferrer' : undefined"
+          >{{ item.text }}</a>
+          <span v-else>{{ item.text }}</span>
+        </template>
+      </div>
     </section>
   </div>
 </template>

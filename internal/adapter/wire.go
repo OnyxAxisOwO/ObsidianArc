@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -301,7 +302,7 @@ func post(
 	// closing the response releases it.
 	response = done(response, nil)
 	if p.StreamIdleTimeout > 0 && strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
-		response.Body = &idleBody{ReadCloser: response.Body, timeout: p.StreamIdleTimeout}
+		response.Body = &idleBody{rc: response.Body, timeout: p.StreamIdleTimeout}
 	}
 	return limitResponse(response), nil
 }
@@ -371,16 +372,39 @@ func providerDeadline(ctx context.Context, p Provider) (
 }
 
 type idleBody struct {
-	io.ReadCloser
-	timeout time.Duration
+	rc        io.ReadCloser
+	timeout   time.Duration
+	fired     atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (b *idleBody) Close() error {
+	b.closeOnce.Do(func() {
+		b.closeErr = b.rc.Close()
+	})
+	return b.closeErr
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
-	var fired atomic.Bool
-	timer := time.AfterFunc(b.timeout, func() { fired.Store(true); _ = b.ReadCloser.Close() })
-	n, err := b.ReadCloser.Read(p)
-	timer.Stop()
-	if fired.Load() {
+	done := make(chan struct{})
+	var claimed atomic.Bool
+	timer := time.AfterFunc(b.timeout, func() {
+		if claimed.CompareAndSwap(false, true) {
+			b.fired.Store(true)
+			_ = b.Close()
+		}
+		close(done)
+	})
+	n, err := b.rc.Read(p)
+	if !timer.Stop() {
+		// If the callback already won the race, wait for its Close to finish so
+		// it cannot overlap a later Read or Close on the underlying body.
+		if !claimed.CompareAndSwap(false, true) {
+			<-done
+		}
+	}
+	if b.fired.Load() {
 		return n, &Error{Kind: ErrorNetwork, Message: "The provider's stream was idle beyond its configured timeout."}
 	}
 	return n, err

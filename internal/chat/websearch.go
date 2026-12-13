@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/adapter"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/conversation"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
 )
@@ -102,6 +104,35 @@ func searchQuery(req TurnRequest, usable []conversation.Message) string {
 	return ""
 }
 
+// webSearchClient blocks cloud metadata, link-local, multicast and unspecified
+// destinations at dial time while still allowing self-hosted SearXNG instances
+// on localhost/LAN. Redirects are capped and refused if they leave http(s).
+var webSearchClient = &http.Client{
+	Timeout: webSearchTimeout,
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: 5 * time.Second,
+			Control: adapter.RefuseDestination,
+		}).DialContext,
+		TLSHandshakeTimeout:    5 * time.Second,
+		ResponseHeaderTimeout:  webSearchTimeout,
+		MaxResponseHeaderBytes: 64 << 10,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return errors.New("too many redirects")
+		}
+		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+			return errWebSearchEndpoint
+		}
+		if req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+		}
+		return nil
+	},
+}
+
 // webSearch asks the configured endpoint and returns at most limit usable
 // results. A missing endpoint falls back to Bing so an operator who only turns
 // the feature on does not also have to know a URL.
@@ -144,8 +175,7 @@ func (s *Service) webSearch(ctx context.Context, query string) ([]SearchResult, 
 	request.Header.Set("Accept", "application/json, text/html;q=0.9, */*;q=0.8")
 	request.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
-	client := &http.Client{Timeout: webSearchTimeout}
-	response, err := client.Do(request)
+	response, err := webSearchClient.Do(request)
 	if err != nil {
 		return nil, searchTransportError(err)
 	}

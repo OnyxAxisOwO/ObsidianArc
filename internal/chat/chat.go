@@ -32,6 +32,7 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/database"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/id"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/model"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/plugingate"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
 )
@@ -56,6 +57,9 @@ type Service struct {
 	// where the rules an account must not switch off live, and this text is
 	// written by that account. Optional; nil means projects add nothing.
 	ProjectInstructions func(ctx context.Context, actor user.User, projectID string) string
+
+	gate      plugingate.Gate
+	turnHooks []TurnHook
 }
 
 func NewService(
@@ -117,6 +121,7 @@ type TurnRecord struct {
 	RequestID      string
 	Usage          adapter.Usage
 	Credits        float64
+	CostMicros     int64
 	Status         Status
 	ErrorCode      string
 	StartedAt      time.Time
@@ -221,6 +226,17 @@ func (s *Service) Prepare(ctx context.Context, req *TurnRequest) (model.Resolved
 		return model.Resolved{}, noop, err
 	}
 	req.Model = resolved.Model
+
+	if len(s.turnHooks) > 0 && strings.TrimSpace(req.Content) != "" {
+		if err := s.CheckBeforeTurn(ctx, TurnHookInput{
+			User:   req.User,
+			Model:  resolved.Model,
+			Source: "web",
+			Prompt: req.Content,
+		}); err != nil {
+			return model.Resolved{}, noop, err
+		}
+	}
 
 	if s.Authorize == nil {
 		return resolved, noop, nil
@@ -376,6 +392,26 @@ func (s *Service) Run(ctx context.Context, req TurnRequest, resolved model.Resol
 			return s.finishReply(saveCtx, finish, emit, StatusError, "refusal")
 		}
 		return s.finishFailed(saveCtx, ctx, finish, chatErr, emit, clientGone)
+	}
+	if len(s.turnHooks) > 0 && (finish.answer != "" || finish.reasoning != "") {
+		reply := finish.answer
+		if finish.reasoning != "" {
+			if reply != "" {
+				reply = finish.reasoning + "\n" + reply
+			} else {
+				reply = finish.reasoning
+			}
+		}
+		if err := s.CheckAfterTurn(saveCtx, TurnHookOutput{
+			User:      req.User,
+			Model:     resolved.Model,
+			Source:    "web",
+			Prompt:    req.Content,
+			Reply:     reply,
+			RequestID: requestID,
+		}); err != nil {
+			return s.finishFailed(saveCtx, ctx, finish, err, emit, clientGone)
+		}
 	}
 	return s.finishOK(saveCtx, finish, emit)
 }
@@ -624,7 +660,7 @@ func (s *Service) buildRequest(ctx context.Context, req TurnRequest, resolved mo
 	// it is the request leaving the server. Everything the user can observe —
 	// the name on the answer, the ledger row, the credit weights — is still
 	// taken from the model they picked.
-	return adapter.ChatRequest{
+	chatReq := adapter.ChatRequest{
 		Model:     resolved.Upstream.Spec(),
 		System:    system,
 		Messages:  out,
@@ -632,7 +668,43 @@ func (s *Service) buildRequest(ctx context.Context, req TurnRequest, resolved mo
 		Reasoning: reasoning,
 		Stream:    req.Stream,
 		Extra:     resolved.Upstream.Extra(),
-	}, nil
+	}
+	if resolved.Model.EnablePromptCache || resolved.Upstream.EnablePromptCache {
+		switch resolved.Provider.Kind {
+		case adapter.KindAnthropic:
+			// Place ephemeral cache breakpoints on the system prompt and on the
+			// last prior message so multi-turn web conversations hit Anthropic's
+			// prompt cache without altering proxy/API requests.
+			if system != "" && resolved.Upstream.SupportsSystemPrompt {
+				chatReq.SystemParts = []adapter.Part{{
+					Kind:         adapter.PartText,
+					Text:         system,
+					CacheControl: &adapter.CacheControl{Type: "ephemeral"},
+				}}
+			}
+			if len(chatReq.Messages) >= 2 {
+				prev := &chatReq.Messages[len(chatReq.Messages)-2]
+				// Attach the breakpoint to the last non-empty cacheable part;
+				// Anthropic rejects cache_control on empty text or thinking blocks.
+				for i := len(prev.Parts) - 1; i >= 0; i-- {
+					p := &prev.Parts[i]
+					cacheable := (p.Kind == adapter.PartText && p.Text != "") ||
+						(p.Kind == adapter.PartImage && len(p.Data) > 0) ||
+						(p.Kind == adapter.PartToolCall && p.ToolName != "") ||
+						(p.Kind == adapter.PartToolResult && p.ToolCallID != "")
+					if cacheable {
+						p.CacheControl = &adapter.CacheControl{Type: "ephemeral"}
+						break
+					}
+				}
+			}
+		case adapter.KindOpenAI:
+			if state.conversationID != "" {
+				chatReq.PromptCacheKey = "conv:" + state.conversationID
+			}
+		}
+	}
+	return chatReq, nil
 }
 
 type finished struct {
@@ -779,6 +851,14 @@ func (s *Service) record(ctx context.Context, f finished, messageID string, stat
 	if s.OnTurn == nil {
 		return
 	}
+	cost := f.resolved.Model.CalculateCost(f.usage, 1)
+	credits := cost.Credits
+	costMicros := cost.CostMicros
+	// Do not charge request_weight when the upstream failed with zero tokens.
+	if status == StatusError && f.usage.Total() == 0 {
+		credits = 0
+		costMicros = 0
+	}
 	s.OnTurn(ctx, TurnRecord{
 		User:           f.request.User,
 		Model:          f.resolved.Model,
@@ -788,7 +868,8 @@ func (s *Service) record(ctx context.Context, f finished, messageID string, stat
 		ConversationID: f.prepared.conversationID,
 		MessageID:      messageID,
 		Usage:          f.usage,
-		Credits:        f.resolved.Model.Credits(f.usage),
+		Credits:        credits,
+		CostMicros:     costMicros,
 		Status:         status,
 		ErrorCode:      code,
 		StartedAt:      f.startedAt,

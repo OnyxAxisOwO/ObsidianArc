@@ -6,6 +6,7 @@ import { IconCheck, IconChevron, IconCopy } from '@/icons';
 import { t } from '@/composables/useI18n';
 import { useLatestTimeout } from '@/composables/useLatestTimeout';
 import { copyToClipboard } from '@/lib/clipboard';
+import { compactNumber } from '@/lib/format';
 import type { AvailableModel } from './useModels';
 import '@/styles/_model-info.scss';
 
@@ -26,9 +27,38 @@ const specs = computed(() => {
     model.supports_tools && t('specTools'),
     model.supports_chat_image_gen && t('canImageGen'),
   ].filter(Boolean).join(' · ');
+  const p = model.pricing;
+  const priceLine = p
+    ? `${p.input_price_per_m} / ${p.output_price_per_m}${p.thinking_price_per_m >= 0 ? ` (${p.thinking_price_per_m})` : ''}${p.price_multiplier !== 1 ? ` ×${p.price_multiplier}` : ''}`
+    : '';
+  const hasCachePricing = !!p && (p.cache_read_price_per_m >= 0 || p.cache_write_price_per_m >= 0 || p.cache_write_1h_price_per_m >= 0);
+  const cacheLine = hasCachePricing && p
+    ? `${p.cache_read_price_per_m >= 0 ? p.cache_read_price_per_m : p.input_price_per_m} / ${p.cache_write_price_per_m >= 0 ? p.cache_write_price_per_m : p.input_price_per_m}${p.cache_write_1h_price_per_m >= 0 ? ` / ${p.cache_write_1h_price_per_m} (1h)` : ''}`
+    : '';
+  const requestLine = p && p.request_price > 0 ? String(p.request_price) : '';
+  let tiersLine = '';
+  if (p?.pricing_tiers?.length) {
+    let prevBound = 0;
+    const parts = p.pricing_tiers.map((tier) => {
+      const bound = tier.up_to_tokens > 0
+        ? `≤${compactNumber(tier.up_to_tokens)}`
+        : prevBound > 0 ? `>${compactNumber(prevBound)}` : '∞';
+      if (tier.up_to_tokens > 0) prevBound = tier.up_to_tokens;
+      const inRate = tier.input_price_per_m >= 0 ? tier.input_price_per_m : p.input_price_per_m;
+      const outRate = tier.output_price_per_m >= 0 ? tier.output_price_per_m : p.output_price_per_m;
+      const mult = tier.multiplier && tier.multiplier !== 1 ? ` ×${tier.multiplier}` : '';
+      return `${bound}: ${inRate}/${outRate}${mult}`;
+    });
+    const modeLabel = p.pricing_tier_mode === 'progressive' ? t('pricingTierProgressive') : t('pricingTierFlat');
+    tiersLine = `${modeLabel} · ${parts.join('; ')}`;
+  }
   return [
     { label: t('specContext'), value: model.context_window > 0 ? String(model.context_window) : '' },
     { label: t('specOutput'), value: model.max_output_tokens > 0 ? String(model.max_output_tokens) : '' },
+    { label: t('pricingPerM'), value: priceLine },
+    { label: t('pricingCache'), value: cacheLine },
+    { label: t('pricingRequest'), value: requestLine },
+    { label: t('pricingTiersLabel'), value: tiersLine },
     { label: t('apiNameLabel'), value: model.api_name ?? '', copy: true },
     { label: t('specCan'), value: can },
   ].filter((row) => row.value);

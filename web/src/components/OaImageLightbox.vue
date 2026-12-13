@@ -31,6 +31,7 @@ function safeSource(value: string): string {
   // of "javascript:" hide the scheme, so the probe and the value are one string.
   const source = value.trim();
   const probe = source.replace(/[\u0000-\u0020\u007f]/g, '');
+  if (probe.startsWith('//')) return '';
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(probe)?.[1]?.toLowerCase();
   if (!scheme) return source;
   if (scheme === 'http' || scheme === 'https' || scheme === 'blob') return source;

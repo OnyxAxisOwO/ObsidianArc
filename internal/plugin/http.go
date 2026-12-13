@@ -138,7 +138,26 @@ func (h *Handlers) checkSettingGrants(actor user.User, values map[string]string)
 }
 
 func (h *Handlers) enable(w http.ResponseWriter, r *http.Request) error {
+	var body confirmBody
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := httpx.DecodeJSON(w, r, &body, maxConfirmBody); err != nil {
+			// Allow callers that send no body when two-step verification is off.
+			var he *httpx.Error
+			if !errors.As(err, &he) || he.Code != "invalid_json" {
+				return err
+			}
+			if h.twoFactorRequired() {
+				return err
+			}
+		}
+	}
 	name := r.PathValue("name")
+	if _, err := h.manager.Info(name); err != nil {
+		return translate(err)
+	}
+	if err := h.verify(w, r, body.TwoFactorCode); err != nil {
+		return err
+	}
 	if err := h.manager.Enable(r.Context(), h.actor(r), name); err != nil {
 		return translate(err)
 	}
@@ -306,6 +325,11 @@ func (h *Handlers) preview(w http.ResponseWriter, r *http.Request) error {
 	if err := r.ParseMultipartForm(formMemory); err != nil {
 		return httpx.BadRequestCode("invalid_package", "The upload could not be read; the package may be larger than %d MiB.", arcx.MaxArchive>>20)
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	file, _, err := r.FormFile("file")
 	if err != nil {
 		return httpx.BadRequestCode("invalid_package", "Choose a plugin package to upload.")

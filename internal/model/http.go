@@ -72,6 +72,8 @@ type Public struct {
 	// The model has been failing often enough that somebody deserves to know
 	// before they type a long question into it.
 	Unstable bool `json:"unstable,omitempty"`
+	// Pricing metadata exposed to users when per-million pricing is configured.
+	Pricing *Pricing `json:"pricing,omitempty"`
 }
 
 // PublicTier is a tier without its budget: how much thinking a name buys is
@@ -95,6 +97,10 @@ func toPublic(record Model, live Liveness, claims int) Public {
 	}
 	for _, tier := range record.ReasoningTiers {
 		out.ReasoningTiers = append(out.ReasoningTiers, PublicTier{ID: tier.ID, Name: tier.Name})
+	}
+	if record.PricingMode == PricingPerMillion {
+		p := record.Pricing
+		out.Pricing = &p
 	}
 	return out
 }
@@ -160,6 +166,10 @@ func TranslateError(err error) error {
 		return httpx.BadRequest("A route is one hop: that model is already routed, or another model routes to it.")
 	case errors.Is(err, ErrRouteTargetMissing):
 		return httpx.BadRequest("Route target does not exist.")
+	case errors.Is(err, ErrInvalidPricingMode):
+		return httpx.BadRequest("Pricing mode must be legacy or per_million.")
+	case errors.Is(err, ErrInvalidTierMode):
+		return httpx.BadRequest("Pricing tier mode must be flat or progressive.")
 	default:
 		return httpx.Internal(err)
 	}

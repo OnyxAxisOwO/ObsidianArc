@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	pathpkg "path"
 	"strconv"
 	"strings"
 	"syscall"
@@ -49,6 +50,13 @@ import (
 type callState struct {
 	tx      *database.Tx
 	console *console.Runtime
+	// kind names which entrypoint invoked the backend ("http", "guard",
+	// "describe", "decorate_invitees", "console", "sweep"). actorMay allows
+	// a missing actor for background sweeps and public HTTP webhooks (which
+	// authenticate their own caller, e.g. with a bearer token or HMAC, while
+	// adminOutOfReach still protects administrator accounts), never for hooks
+	// like guard/describe/decorate_invitees.
+	kind string
 	// The endpoints the running console command declares, as "METHOD /path"
 	// with {name} standing for one segment. console.call reaches these and no
 	// others: they are what help shows the operator the command calls.
@@ -71,6 +79,10 @@ type callState struct {
 	// several refused calls and return one of them, and the terminal must draw
 	// the one returned, not whichever failed last.
 	consoleErrs map[string]error
+}
+
+func (st *callState) allowNoActor() bool {
+	return st == nil || st.kind == "" || st.kind == "sweep" || st.kind == "http"
 }
 
 // noteConsoleErr keeps a console failure under the message the backend is given.
@@ -314,7 +326,7 @@ func (m *Manager) revokeSessionsOp(c *wasm.Call, st *callState, raw json.RawMess
 	if err != nil {
 		return nil, err
 	}
-	return nil, m.granted(c.Ctx, q, c.Info.Actor, a.UserID, "users", func(q database.Queryer) error {
+	return nil, m.granted(c.Ctx, q, st, c.Info.Actor, a.UserID, "users", func(q database.Queryer) error {
 		// Answering success without a session store would tell the package its
 		// account is signed out when it is not, so the call is refused instead.
 		// It is checked under the grant, so a caller without one is still told
@@ -461,9 +473,19 @@ func (m *Manager) revokeCardsOp(c *wasm.Call, st *callState, raw json.RawMessage
 		return nil, err
 	}
 	var revoked int
-	err = m.granted(c.Ctx, q, c.Info.Actor, a.UserID, "users", func(q database.Queryer) error {
+	err = m.granted(c.Ctx, q, st, c.Info.Actor, a.UserID, "users", func(q database.Queryer) error {
 		if m.host == nil || m.host.Cards == nil {
 			return noHost("card store")
+		}
+		target, err := m.users.ByID(c.Ctx, q, a.UserID)
+		switch {
+		case err == nil:
+			self := c.Info.Actor != nil && c.Info.Actor.ID == a.UserID
+			if !self && m.adminOutOfReach(c.Ctx, q, c.Info.Actor, target) {
+				return &wasm.HostError{Code: "admin_account", Message: "a plugin cannot modify an administrator's reset cards"}
+			}
+		case !errors.Is(err, user.ErrNotFound):
+			return &wasm.HostError{Code: "users", Message: err.Error()}
 		}
 		n, err := m.host.Cards.RevokeAvailable(c.Ctx, q, a.UserID, a.Count)
 		if err != nil {
@@ -758,9 +780,10 @@ var fetchClient = &http.Client{
 			Timeout: fetchDialTimeout,
 			Control: refuseFetchAddress,
 		}).DialContext,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       fetchIdleTimeout,
-		ResponseHeaderTimeout: fetchHeaderTimeout,
+		MaxIdleConns:           16,
+		IdleConnTimeout:        fetchIdleTimeout,
+		ResponseHeaderTimeout:  fetchHeaderTimeout,
+		MaxResponseHeaderBytes: 64 << 10,
 	},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
@@ -791,19 +814,11 @@ var fetchClient = &http.Client{
 // the check sees the address. The zone is dropped before the comparison:
 // netip's == counts it as part of the address, so a zoned fd00:ec2::254 or
 // ::%en0 would slip past the metadata list and the unspecified check.
-func refuseFetchAddress(_, address string, _ syscall.RawConn) error {
-	addrPort, err := netip.ParseAddrPort(address)
-	if err != nil {
+func refuseFetchAddress(network, address string, raw syscall.RawConn) error {
+	if _, err := netip.ParseAddrPort(address); err != nil {
 		return err
 	}
-	ip := addrPort.Addr().Unmap().WithZone("")
-	// The NAT64/6to4 expansion and the metadata list are the provider
-	// dialer's own. They were copies once, and the copies drifted.
-	if embedded, ok := adapter.EmbeddedIPv4(ip); ok {
-		ip = embedded
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() ||
-		adapter.IsCloudMetadata(ip) {
+	if err := adapter.RefuseDestination(network, address, raw); err != nil {
 		return errors.New("that address is not reachable from a plugin")
 	}
 	return nil
@@ -904,7 +919,7 @@ func (m *Manager) userOp(c *wasm.Call, st *callState, op string, raw json.RawMes
 		if a.ID == "" || (status != user.StatusActive && status != user.StatusDisabled) {
 			return nil, badArg("users.set_status needs an id and a status of active or disabled")
 		}
-		return nil, m.changeAccount(c.Ctx, q, c.Info.Actor, a.ID, false, func(q database.Queryer) error {
+		return nil, m.changeAccount(c.Ctx, q, st, c.Info.Actor, a.ID, false, func(q database.Queryer) error {
 			if _, err := m.users.UpdateAdminFields(c.Ctx, q, a.ID, user.AdminUpdate{Status: &status}); err != nil {
 				return err
 			}
@@ -922,7 +937,7 @@ func (m *Manager) userOp(c *wasm.Call, st *callState, op string, raw json.RawMes
 		if a.ID == "" {
 			return nil, badArg("users.delete needs an id")
 		}
-		return nil, m.changeAccount(c.Ctx, q, c.Info.Actor, a.ID, true, func(q database.Queryer) error {
+		return nil, m.changeAccount(c.Ctx, q, st, c.Info.Actor, a.ID, true, func(q database.Queryer) error {
 			return m.users.Delete(c.Ctx, q, a.ID)
 		})
 	}
@@ -944,7 +959,7 @@ func (m *Manager) userOp(c *wasm.Call, st *callState, op string, raw json.RawMes
 // When the backend has a transaction open and says the call belongs to it, the
 // lock is taken in that one and held until the backend ends it; otherwise the
 // check and the change share a short transaction of their own.
-func (m *Manager) changeAccount(ctx context.Context, q database.Queryer, actor *wasm.Actor, id string, deleting bool, change func(database.Queryer) error) error {
+func (m *Manager) changeAccount(ctx context.Context, q database.Queryer, st *callState, actor *wasm.Actor, id string, deleting bool, change func(database.Queryer) error) error {
 	run := func(tx *database.Tx) error {
 		if err := settings.Lock(ctx, tx); err != nil {
 			return err
@@ -952,7 +967,7 @@ func (m *Manager) changeAccount(ctx context.Context, q database.Queryer, actor *
 		// Before the lookup, so a caller without the grant gets the same refusal
 		// whether or not the account exists; after it, the answer would tell
 		// apart an account that is there from one that is not.
-		if !m.actorMay(ctx, tx, actor, id, "users") {
+		if !m.actorMay(ctx, tx, st, actor, id, "users") {
 			return actorGrantDenied()
 		}
 		target, err := m.users.ByID(ctx, tx, id)
@@ -999,14 +1014,14 @@ func actorGrantDenied() error {
 // taken in that one and held until the backend ends it; otherwise the check and
 // the change share a short transaction of their own, which never spans a
 // provider call.
-func (m *Manager) granted(ctx context.Context, q database.Queryer, actor *wasm.Actor, target, permission string, change func(database.Queryer) error) error {
+func (m *Manager) granted(ctx context.Context, q database.Queryer, st *callState, actor *wasm.Actor, target, permission string, change func(database.Queryer) error) error {
 	run := func(tx *database.Tx) error {
 		if actor != nil && actor.ID != "" && actor.ID != target {
 			if _, err := tx.Exec(ctx, `UPDATE users SET updated_at = updated_at WHERE id = ?`, actor.ID); err != nil {
 				return err
 			}
 		}
-		if !m.actorMay(ctx, tx, actor, target, permission) {
+		if !m.actorMay(ctx, tx, st, actor, target, permission) {
 			return actorGrantDenied()
 		}
 		return change(tx)
@@ -1019,12 +1034,17 @@ func (m *Manager) granted(ctx context.Context, q database.Queryer, actor *wasm.A
 
 // actorMay is whether the request a call answers for may act on the account
 // target under the grant permission. An account acting on itself is
-// self-service, and a call with no actor is a sweep's, which has no request to
-// answer for. Anybody else's account needs an active administrator holding the
-// grant, read again here as superAdminActing reads the role, so a grant taken
-// away since the session began is not used.
-func (m *Manager) actorMay(ctx context.Context, q database.Queryer, actor *wasm.Actor, target, permission string) bool {
-	if actor == nil || actor.ID == "" || actor.ID == target {
+// self-service; a sweep or a plugin-authenticated public HTTP webhook has no
+// session actor (and adminOutOfReach still blocks touching administrator
+// accounts). Hooks such as guard, describe, or decorate_invitees must never
+// mutate another user without an actor. Anybody else's account needs an active
+// administrator holding the grant, read again here as superAdminActing reads
+// the role, so a grant taken away since the session began is not used.
+func (m *Manager) actorMay(ctx context.Context, q database.Queryer, st *callState, actor *wasm.Actor, target, permission string) bool {
+	if actor == nil || actor.ID == "" {
+		return st.allowNoActor()
+	}
+	if actor.ID == target {
 		return true
 	}
 	account, err := m.users.ByID(ctx, q, actor.ID)
@@ -1079,8 +1099,17 @@ func (m *Manager) rewardOp(c *wasm.Call, st *callState, plugin, op string, raw j
 		grant = "users"
 	}
 	var out any
-	err = m.granted(c.Ctx, q, c.Info.Actor, a.UserID, grant, func(q database.Queryer) error {
-		var err error
+	err = m.granted(c.Ctx, q, st, c.Info.Actor, a.UserID, grant, func(q database.Queryer) error {
+		target, err := m.users.ByID(c.Ctx, q, a.UserID)
+		switch {
+		case err == nil:
+			self := c.Info.Actor != nil && c.Info.Actor.ID == a.UserID
+			if !self && m.adminOutOfReach(c.Ctx, q, c.Info.Actor, target) {
+				return &wasm.HostError{Code: "admin_account", Message: "a plugin cannot grant rewards to an administrator's account"}
+			}
+		case !errors.Is(err, user.ErrNotFound):
+			return &wasm.HostError{Code: "users", Message: err.Error()}
+		}
 		out, err = m.reward(c, q, plugin, op, a)
 		return err
 	})
@@ -1258,14 +1287,30 @@ func (m *Manager) consoleOp(c *wasm.Call, st *callState, op string, raw json.Raw
 }
 
 // declaresEndpoint is whether method and path are one of the endpoints given.
-// A query string is the command's to choose and is not compared. A {name}
-// segment matches any one segment but a dot or two, which the router would
-// clean into a different path from the one declared.
-func declaresEndpoint(endpoints []string, method, path string) bool {
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		path = path[:i]
+// A query string is the command's to choose and is not compared. Fragments,
+// percent-encoded slashes/dots and non-canonical paths are rejected before
+// matching so net/url parsing in the dispatcher cannot rewrite a path onto
+// another route.
+func declaresEndpoint(endpoints []string, method, rawPath string) bool {
+	if strings.ContainsAny(rawPath, "#\\") {
+		return false
 	}
-	got := strings.Split(path, "/")
+	pathPart := rawPath
+	if i := strings.IndexByte(pathPart, '?'); i >= 0 {
+		pathPart = pathPart[:i]
+	}
+	lower := strings.ToLower(pathPart)
+	if strings.Contains(lower, "%2f") || strings.Contains(lower, "%2e") || strings.Contains(lower, "%5c") {
+		return false
+	}
+	u, err := url.Parse(rawPath)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Fragment != "" || u.RawPath != "" {
+		return false
+	}
+	if u.Path != pathPart || pathpkg.Clean(u.Path) != u.Path {
+		return false
+	}
+	got := strings.Split(u.Path, "/")
 	for _, endpoint := range endpoints {
 		wantMethod, pattern, ok := strings.Cut(endpoint, " ")
 		if !ok || wantMethod != method {

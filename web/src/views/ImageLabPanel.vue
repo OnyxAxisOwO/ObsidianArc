@@ -400,8 +400,14 @@ async function handleDelete(id: string): Promise<void> {
   }
 }
 
+const ASPECT_DIRECTIVE_RE = /(?:\r?\n)*\[System: Output aspect ratio:[^\]]*\]\s*$/g;
+
+function stripAspectDirective(raw: string): string {
+  return raw.replace(ASPECT_DIRECTIVE_RE, '').trim();
+}
+
 function usePrompt(item: ImageGenerationRecord): void {
-  prompt.value = item.prompt;
+  prompt.value = stripAspectDirective(item.prompt);
   if (item.style) {
     selectedStyle.value = item.style;
   }
@@ -415,7 +421,7 @@ function usePrompt(item: ImageGenerationRecord): void {
 }
 
 async function generate(): Promise<void> {
-  const text = prompt.value.trim();
+  const text = stripAspectDirective(prompt.value.trim());
   if (!text || !selectedModelID.value || busy.value || preparing.value) return;
 
   error.value = '';
@@ -515,7 +521,7 @@ async function generate(): Promise<void> {
           id: `image-gen-${Date.now()}`,
           kind: 'image_generation_complete',
           params: { count: res.images.length },
-          link: '/',
+          link: '/image-lab',
           created_at: Date.now(),
         });
       }

@@ -97,7 +97,10 @@ func init() {
 		Args: []Arg{
 			{Name: "provider", Hint: Text{EN: "provider id, from oauth list", ZH: "登录方式 id，来自 oauth list"}, Required: true},
 		},
-		Examples:    []string{"oauth unlink github --yes", "oauth unlink google -y"},
+		Flags: []Flag{
+			{Name: "--password", Value: "PASSWORD", Hint: Text{EN: "current password when your account has one", ZH: "账户已设密码时用于确认的当前密码"}},
+		},
+		Examples:    []string{"oauth unlink github --yes", "oauth unlink google --password SECRET -y"},
 		SeeAlso:     []string{"oauth list", "profile password"},
 		Permission:  Anyone,
 		Destructive: true,
@@ -107,8 +110,12 @@ func init() {
 			if err != nil {
 				return err
 			}
+			var body any
+			if pw := rt.String("password"); pw != "" {
+				body = map[string]any{"password": pw}
+			}
 			if _, _, err := rt.Call(http.MethodDelete,
-				"/api/auth/oauth/connections/"+url.PathEscape(provider), nil); err != nil {
+				"/api/auth/oauth/connections/"+url.PathEscape(provider), body); err != nil {
 				return err
 			}
 			return rt.confirm(Text{EN: "disconnected.", ZH: "已解绑。"})

@@ -82,13 +82,13 @@ func (a anthropicAdapter) buildBody(p Provider, req ChatRequest) (map[string]any
 	wantsThinking := req.Reasoning.Enabled && req.Model.SupportsReasoning &&
 		resolveReasoningStyle(p) == ReasoningAnthropic
 
-	// Once the turn being answered holds a tool call or result, thinking is
-	// off. The API wants the signed thinking block that produced a replayed
-	// tool_use sent back with it, and the transcript keeps no such block, so a
-	// continuation with thinking on is refused. A new question after a finished
-	// tool loop is a turn of its own with no tool call to replay, and keeps its
-	// reasoning.
-	thinking := wantsThinking && !carriesToolTurns(req.Messages)
+	// Once the turn being answered holds a tool call or result without signed
+	// thinking blocks replayed from the assistant turn that produced it,
+	// thinking must be turned off or Anthropic refuses the continuation. When
+	// the caller replays signed thinking / redacted_thinking blocks (as
+	// /v1/messages agents do), thinking stays on across the tool loop.
+	unsignedToolContinuation := carriesUnsignedToolTurns(req.Messages)
+	thinking := wantsThinking && !unsignedToolContinuation
 
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
@@ -152,7 +152,7 @@ func (a anthropicAdapter) buildBody(p Provider, req ChatRequest) (map[string]any
 		// same trade as the temperature above. It is dropped on continuations
 		// too, where thinking itself is off: see wantsThinking.
 		if choice, ok := anthropicToolChoice(req.ToolChoice); ok &&
-			(!wantsThinking || req.ToolChoice.Mode == ToolChoiceNone || (!thinking && !carriesToolTurns(req.Messages))) {
+			(!wantsThinking || req.ToolChoice.Mode == ToolChoiceNone || (!thinking && !unsignedToolContinuation)) {
 			body["tool_choice"] = choice
 		}
 	}
@@ -166,28 +166,59 @@ func (a anthropicAdapter) buildBody(p Provider, req ChatRequest) (map[string]any
 		body["tool_choice"] = choice
 	}
 	for key, value := range req.Extra {
+		if value == nil {
+			delete(body, key)
+			continue
+		}
 		body[key] = value
 	}
 	return body, carriedImages
 }
 
-// carriesToolTurns reports whether the turn being answered holds a tool call or
-// a tool result, which is what makes a request a continuation of a tool loop.
-// That turn is everything since the last user message: a loop that finished
-// before the user asked something new is history, and its calls need no
-// signed block now.
-func carriesToolTurns(messages []Message) bool {
+// carriesUnsignedToolTurns reports whether the turn being answered holds a
+// tool continuation whose assistant tool_use messages lack signed thinking
+// blocks. When signed thinking or redacted_thinking blocks are present on
+// those assistant turns, Anthropic accepts extended thinking on continuations.
+func carriesUnsignedToolTurns(messages []Message) bool {
+	hasToolActivity := false
+	hasSignedThinkingOnToolTurn := false
+	hasUnsignedAssistantToolTurn := false
 	for i := len(messages) - 1; i >= 0; i-- {
-		for _, part := range messages[i].Parts {
-			if part.Kind == PartToolCall || part.Kind == PartToolResult {
-				return true
+		msg := messages[i]
+		hasCall, hasResult, hasSigned := false, false, false
+		for _, part := range msg.Parts {
+			switch part.Kind {
+			case PartToolCall:
+				hasCall = true
+				hasToolActivity = true
+			case PartToolResult:
+				hasResult = true
+				hasToolActivity = true
+			case PartThinking:
+				if part.Signature != "" {
+					hasSigned = true
+				}
+			case PartRedactedThinking:
+				if part.RedactedData != "" {
+					hasSigned = true
+				}
 			}
 		}
-		if messages[i].Role == RoleUser {
-			return false
+		if msg.Role == RoleAssistant && hasCall {
+			if hasSigned {
+				hasSignedThinkingOnToolTurn = true
+			} else {
+				hasUnsignedAssistantToolTurn = true
+			}
+		}
+		if msg.Role == RoleUser && !hasResult {
+			break
 		}
 	}
-	return false
+	if !hasToolActivity {
+		return false
+	}
+	return hasUnsignedAssistantToolTurn || !hasSignedThinkingOnToolTurn
 }
 
 func anthropicTools(tools []Tool) []map[string]any {
@@ -282,11 +313,28 @@ func (anthropicAdapter) buildMessages(req ChatRequest) ([]anthropicMessage, bool
 	carriedImages := false
 
 	for _, message := range req.Messages {
-		var results, images, calls []any
+		var thinkingBlocks, results, images, calls []any
 		text := strings.Builder{}
 
 		for _, part := range message.Parts {
 			switch part.Kind {
+			case PartThinking:
+				if part.Signature == "" {
+					continue
+				}
+				thinkingBlocks = append(thinkingBlocks, map[string]any{
+					"type":      "thinking",
+					"thinking":  part.Text,
+					"signature": part.Signature,
+				})
+			case PartRedactedThinking:
+				if part.RedactedData == "" {
+					continue
+				}
+				thinkingBlocks = append(thinkingBlocks, map[string]any{
+					"type": "redacted_thinking",
+					"data": part.RedactedData,
+				})
 			case PartText:
 				if part.Text != "" {
 					text.WriteString(part.Text)
@@ -321,11 +369,12 @@ func (anthropicAdapter) buildMessages(req ChatRequest) ([]anthropicMessage, bool
 
 		// The order the API requires, and the order that reads best.
 		//
-		// Tool results head their turn — the API refuses a turn whose results
-		// come after anything else. Text precedes the pictures it is about,
-		// because the models follow an instruction better that way. Tool
-		// calls come last, after whatever the model said about making them.
-		blocks := make([]any, 0, len(results)+len(images)+len(calls)+1)
+		// Signed thinking blocks lead assistant turns; tool results head user
+		// turns — the API refuses a turn whose results come after anything
+		// else. Text precedes the pictures it is about, because the models
+		// follow an instruction better that way. Tool calls come last.
+		blocks := make([]any, 0, len(thinkingBlocks)+len(results)+len(images)+len(calls)+1)
+		blocks = append(blocks, thinkingBlocks...)
 		blocks = append(blocks, results...)
 		if text.Len() > 0 {
 			blocks = append(blocks, anthropicTextBlock{Type: "text", Text: text.String()})
@@ -336,23 +385,43 @@ func (anthropicAdapter) buildMessages(req ChatRequest) ([]anthropicMessage, bool
 			// Moving or joining a marked block changes the cached prefix.
 			blocks = nil
 			for _, part := range message.Parts {
-				block := map[string]any{}
+				var block map[string]any
 				switch part.Kind {
+				case PartThinking:
+					if part.Signature == "" {
+						continue
+					}
+					block = map[string]any{"type": "thinking", "thinking": part.Text, "signature": part.Signature}
+				case PartRedactedThinking:
+					if part.RedactedData == "" {
+						continue
+					}
+					block = map[string]any{"type": "redacted_thinking", "data": part.RedactedData}
 				case PartText:
+					if part.Text == "" {
+						continue
+					}
 					block = map[string]any{"type": "text", "text": part.Text}
 				case PartImage:
 					if !req.Model.SupportsImages || len(part.Data) == 0 {
 						continue
 					}
 					block = map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": part.MediaType, "data": base64.StdEncoding.EncodeToString(part.Data)}}
+					carriedImages = true
 				case PartToolCall:
+					if part.ToolName == "" {
+						continue
+					}
 					block = map[string]any{"type": "tool_use", "id": part.ToolCallID, "name": part.ToolName, "input": toolInput(part.ToolArgs)}
 				case PartToolResult:
+					if part.ToolCallID == "" {
+						continue
+					}
 					block = map[string]any{"type": "tool_result", "tool_use_id": part.ToolCallID, "content": part.Text, "is_error": part.ToolIsError}
 				default:
 					continue
 				}
-				if part.CacheControl != nil {
+				if part.CacheControl != nil && part.Kind != PartThinking && part.Kind != PartRedactedThinking {
 					block["cache_control"] = part.CacheControl
 				}
 				blocks = append(blocks, block)
@@ -417,6 +486,29 @@ func (a anthropicAdapter) Chat(ctx context.Context, client *http.Client, p Provi
 		body["stream"] = true
 	}
 
+	if requestUsesExtendedCacheTTL(req) {
+		// Copy the provider headers map before adding the 1-hour cache TTL beta
+		// flag so shared provider config is never mutated across requests.
+		headers := make(map[string]string, len(p.Headers)+1)
+		existingBeta := ""
+		for k, v := range p.Headers {
+			headers[k] = v
+			if strings.EqualFold(k, "Anthropic-Beta") {
+				existingBeta = v
+				delete(headers, k)
+			}
+		}
+		const extendedCacheBeta = "extended-cache-ttl-2025-04-11"
+		if existingBeta == "" {
+			headers["Anthropic-Beta"] = extendedCacheBeta
+		} else if !strings.Contains(existingBeta, extendedCacheBeta) {
+			headers["Anthropic-Beta"] = existingBeta + "," + extendedCacheBeta
+		} else {
+			headers["Anthropic-Beta"] = existingBeta
+		}
+		p.Headers = headers
+	}
+
 	response, err := postJSON(ctx, client, p, endpoint, body)
 	if err != nil {
 		return Result{}, err
@@ -442,7 +534,7 @@ func (a anthropicAdapter) Chat(ctx context.Context, client *http.Client, p Provi
 		result.StreamFallbackReason = "the endpoint answered with " +
 			fallbackContentType(response.Header.Get("Content-Type")) + " instead of an event stream"
 		if err := emitAll(sink, result); err != nil {
-			return Result{}, err
+			return result, err
 		}
 		return result, nil
 	}
@@ -452,12 +544,14 @@ func (a anthropicAdapter) Chat(ctx context.Context, client *http.Client, p Provi
 func (anthropicAdapter) readOnce(response *http.Response) (Result, error) {
 	var payload struct {
 		Content []struct {
-			Type     string          `json:"type"`
-			Text     string          `json:"text"`
-			Thinking string          `json:"thinking"`
-			ID       string          `json:"id"`
-			Name     string          `json:"name"`
-			Input    json.RawMessage `json:"input"`
+			Type      string          `json:"type"`
+			Text      string          `json:"text"`
+			Thinking  string          `json:"thinking"`
+			Signature string          `json:"signature"`
+			Data      string          `json:"data"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			Input     json.RawMessage `json:"input"`
 		} `json:"content"`
 		StopReason   string              `json:"stop_reason"`
 		StopSequence *string             `json:"stop_sequence"`
@@ -478,6 +572,17 @@ func (anthropicAdapter) readOnce(response *http.Response) (Result, error) {
 			result.Text += block.Text
 		case "thinking":
 			result.Reasoning += block.Thinking
+			result.ThinkingBlocks = append(result.ThinkingBlocks, ThinkingBlock{
+				Thinking:  block.Thinking,
+				Signature: block.Signature,
+			})
+		case "redacted_thinking":
+			if block.Data != "" {
+				result.ThinkingBlocks = append(result.ThinkingBlocks, ThinkingBlock{
+					Redacted:     true,
+					RedactedData: block.Data,
+				})
+			}
 		case "tool_use":
 			if block.Name == "" {
 				continue
@@ -504,17 +609,20 @@ type anthropicStreamEvent struct {
 	// interleave.
 	Index        int `json:"index"`
 	ContentBlock struct {
-		Type     string          `json:"type"`
-		ID       string          `json:"id"`
-		Name     string          `json:"name"`
-		Text     string          `json:"text"`
-		Thinking string          `json:"thinking"`
-		Input    json.RawMessage `json:"input"`
+		Type      string          `json:"type"`
+		ID        string          `json:"id"`
+		Name      string          `json:"name"`
+		Text      string          `json:"text"`
+		Thinking  string          `json:"thinking"`
+		Signature string          `json:"signature"`
+		Data      string          `json:"data"`
+		Input     json.RawMessage `json:"input"`
 	} `json:"content_block"`
 	Delta struct {
-		Type     string `json:"type"`
-		Text     string `json:"text"`
-		Thinking string `json:"thinking"`
+		Type      string `json:"type"`
+		Text      string `json:"text"`
+		Thinking  string `json:"thinking"`
+		Signature string `json:"signature"`
 		// A tool call's arguments, a few characters at a time.
 		PartialJSON  string  `json:"partial_json"`
 		StopReason   string  `json:"stop_reason"`
@@ -557,7 +665,12 @@ func (anthropicAdapter) readStream(ctx context.Context, response *http.Response,
 		arguments strings.Builder
 		initial   json.RawMessage
 	}
+	type pendingThinking struct {
+		text      strings.Builder
+		signature strings.Builder
+	}
 	pending := map[int]*pendingCall{}
+	openThinking := map[int]*pendingThinking{}
 	// message_stop is the provider's own word that the answer is complete. A
 	// body can end cleanly without it, when something between us and the
 	// provider closes the connection after cutting the generation short, and
@@ -629,7 +742,10 @@ func (anthropicAdapter) readStream(ctx context.Context, response *http.Response,
 					}
 				}
 			case "thinking":
+				tb := &pendingThinking{}
+				openThinking[event.Index] = tb
 				if value := event.ContentBlock.Thinking; value != "" {
+					tb.text.WriteString(value)
 					reasoning.WriteString(value)
 					result.Reasoning = reasoning.String()
 					if err := sink(Event{Type: EventReasoning, Text: value}); err != nil {
@@ -637,8 +753,34 @@ func (anthropicAdapter) readStream(ctx context.Context, response *http.Response,
 						return err
 					}
 				}
+				if sig := event.ContentBlock.Signature; sig != "" {
+					tb.signature.WriteString(sig)
+					if err := sink(Event{Type: EventThinkingSignature, Signature: sig}); err != nil {
+						sinkErr = err
+						return err
+					}
+				}
+			case "redacted_thinking":
+				if data := event.ContentBlock.Data; data != "" {
+					result.ThinkingBlocks = append(result.ThinkingBlocks, ThinkingBlock{
+						Redacted:     true,
+						RedactedData: data,
+					})
+					if err := sink(Event{Type: EventRedactedThinking, RedactedData: data}); err != nil {
+						sinkErr = err
+						return err
+					}
+				}
 			}
 		case "content_block_stop":
+			if tb, found := openThinking[event.Index]; found {
+				delete(openThinking, event.Index)
+				result.ThinkingBlocks = append(result.ThinkingBlocks, ThinkingBlock{
+					Thinking:  tb.text.String(),
+					Signature: tb.signature.String(),
+				})
+				return nil
+			}
 			open, found := pending[event.Index]
 			if !found {
 				return nil
@@ -679,9 +821,23 @@ func (anthropicAdapter) readStream(ctx context.Context, response *http.Response,
 			if event.Delta.Thinking == "" {
 				return nil
 			}
+			if tb, found := openThinking[event.Index]; found {
+				tb.text.WriteString(event.Delta.Thinking)
+			}
 			reasoning.WriteString(event.Delta.Thinking)
 			result.Reasoning = reasoning.String()
 			if err := sink(Event{Type: EventReasoning, Text: event.Delta.Thinking}); err != nil {
+				sinkErr = err
+				return err
+			}
+		case "signature_delta":
+			if event.Delta.Signature == "" {
+				return nil
+			}
+			if tb, found := openThinking[event.Index]; found {
+				tb.signature.WriteString(event.Delta.Signature)
+			}
+			if err := sink(Event{Type: EventThinkingSignature, Signature: event.Delta.Signature}); err != nil {
 				sinkErr = err
 				return err
 			}

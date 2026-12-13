@@ -44,6 +44,7 @@ type oidcClaims struct {
 	Subject           string       `json:"sub"`
 	Audience          flexAudience `json:"aud"`
 	AuthorizedParty   string       `json:"azp"`
+	Nonce             string       `json:"nonce"`
 	ExpiresAt         int64        `json:"exp"`
 	Email             string       `json:"email"`
 	EmailVerified     flexBool     `json:"email_verified"`
@@ -59,8 +60,8 @@ type oidcClaims struct {
 // claims that rule still requires on that path are enforced by validateIDTokenClaims.
 func parseIDTokenClaims(rawToken string) (oidcClaims, error) {
 	parts := strings.Split(rawToken, ".")
-	if len(parts) < 2 {
-		return oidcClaims{}, errors.New("malformed jwt: fewer than 2 segments")
+	if len(parts) != 3 {
+		return oidcClaims{}, errors.New("malformed jwt: expected 3 segments")
 	}
 	payloadSegment := parts[1]
 	payload, err := base64.RawURLEncoding.DecodeString(payloadSegment)
@@ -107,12 +108,16 @@ func validateIDTokenClaims(claims oidcClaims, creds Credentials, now time.Time) 
 		if !matched {
 			return fmt.Errorf("id_token aud %v does not name this client %q", []string(claims.Audience), clientID)
 		}
-		// With several audiences the spec requires azp to single out the one
-		// this token was minted for; without it the token is ambiguous about
-		// whose client it belongs to.
-		if len(claims.Audience) > 1 && strings.TrimSpace(claims.AuthorizedParty) != clientID {
-			return fmt.Errorf("id_token names %d audiences without azp naming this client", len(claims.Audience))
+		// OIDC Core §3.1.3.7 rules 4 & 5: when multiple audiences are present,
+		// azp is required and must equal client_id; when azp is present even on
+		// a single-audience token, it must still match this client_id.
+		azp := strings.TrimSpace(claims.AuthorizedParty)
+		if (len(claims.Audience) > 1 && azp != clientID) || (azp != "" && azp != clientID) {
+			return fmt.Errorf("id_token azp %q does not name this client %q", azp, clientID)
 		}
+	}
+	if expected := strings.TrimSpace(creds.ExpectedNonce); expected != "" && claims.Nonce != expected {
+		return errors.New("id_token nonce does not match the request nonce")
 	}
 	if claims.ExpiresAt == 0 {
 		return errors.New("id_token carries no exp")
@@ -237,6 +242,7 @@ func identifyOIDC(ctx context.Context, client *http.Client, creds Credentials, t
 
 	if email != "" && (attested || creds.TrustEmail) {
 		identity.Email = email
+		identity.EmailUnverified = !attested
 	}
 
 	if preferredUsername != "" {

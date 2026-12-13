@@ -62,6 +62,7 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/usage"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/usercheck"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/wallet"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/web"
 )
 
@@ -94,6 +95,7 @@ type Server struct {
 	notify         *notify.Store
 	audit          *audit.Store
 	bonus          *bonus.Store
+	wallet         *wallet.Store
 	invites        *invite.Store
 	instanceBackup *systembackup.Service
 	health         *health.Checker
@@ -199,7 +201,10 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 	invites.Notify = notifyStore
 	quotaService := quota.NewService(db, quota.NewStore(db), settingsService)
 	bonusStore := bonus.NewStore(db)
+	walletStore := wallet.NewStore(db)
 	quotaService.SetBonus(bonusStore)
+	quotaService.SetWallet(walletStore)
+	quotaService.SetGroups(groups)
 	checkinService := checkin.NewService(db, settingsService, bonusStore, cards)
 	// A pool's day is the check-in's day, so the site has one idea of when a
 	// day ends.
@@ -207,6 +212,7 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 	projects := project.NewStore(db)
 
 	chatService := chat.NewService(db, conversations, models, registry, settingsService)
+	chatService.SetPluginGate(pluginGate)
 	// Scoped by owner inside the store, so a conversation carrying somebody
 	// else's project id reads back nothing rather than their brief.
 	chatService.ProjectInstructions = func(ctx context.Context, actor user.User, projectID string) string {
@@ -250,16 +256,26 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 		// does not matter — but which counter each lands in does, so the
 		// reservation carries the moment it was charged and is given back
 		// there rather than wherever the answer happened to finish.
-		tokens, credits := chosen.ReservationEstimate()
-		// An image call is billed once for each picture it returns, so the
-		// reservation has to be for every picture it may ask for. One picture
-		// reserved and four billed overdraws the window by the difference.
-		// Tokens stay as they are: an image turn records none, so nothing
-		// is charged to the per-minute token window for the extra pictures.
-		if pictures > 1 {
-			credits *= float64(pictures)
+		_, groupMult := quotaService.BillingFor(ctx, account)
+		var (
+			tokens  int64
+			credits float64
+			micros  int64
+		)
+		if pictures > 0 {
+			// An image call records zero text tokens and is billed once per
+			// returned picture using the model's per-request fee (Request in
+			// legacy mode or RequestPrice in per_million mode). Using
+			// ReservationEstimateFor would wrongly include DefaultMaxOutput
+			// text tokens and output token cost on every picture.
+			perImage := chosen.CalculateCost(adapter.Usage{}, groupMult)
+			credits = perImage.Credits * float64(pictures)
+			micros = perImage.CostMicros * int64(pictures)
+		} else {
+			hint := quota.EstimateHintFrom(ctx)
+			tokens, credits, micros = chosen.ReservationEstimateFor(hint.PromptTokens, hint.MaxOutputTokens, hint.ReasoningBudget, groupMult)
 		}
-		estimate := quota.Estimate{Tokens: tokens, Credits: credits}
+		estimate := quota.Estimate{Tokens: tokens, Credits: credits, CostMicros: micros}
 		autoReset, err := preferences.Bool(ctx, account.ID, user.AutoUseResetCard)
 		if err != nil {
 			freeSlot()
@@ -313,42 +329,83 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 	chatService.Authorize = func(
 		ctx context.Context, req chat.TurnRequest, resolved model.Resolved,
 	) (chat.Release, error) {
+		if req.Pictures == 0 {
+			promptTokens := adapter.EstimatePrompt(adapter.ChatRequest{
+				Messages: []adapter.Message{{
+					Role:  adapter.RoleUser,
+					Parts: []adapter.Part{{Kind: adapter.PartText, Text: req.Content}},
+				}},
+			})
+			if req.ConversationID != "" {
+				if historyBytes, err := conversations.HistoryBytes(ctx, req.User.ID, req.ConversationID, req.TruncateFromMessageID); err == nil && historyBytes > 0 {
+					promptTokens += int(historyBytes / 4)
+				}
+			}
+			reasoningBudget := 0
+			if req.Reasoning.Enabled && resolved.Upstream.SupportsReasoning {
+				reasoningBudget = req.Reasoning.Budget
+			}
+			ctx = quota.WithEstimateHint(ctx, quota.EstimateHint{
+				PromptTokens:    promptTokens,
+				ReasoningBudget: reasoningBudget,
+			})
+		}
 		return guard(ctx, req.User, resolved.Model, req.Pictures)
 	}
 	recordTurn := func(ctx context.Context, record chat.TurnRecord) {
 		if err := users.MarkActive(ctx, record.User.ID, record.FinishedAt.UnixMilli()); err != nil {
 			slog.ErrorContext(ctx, "could not record account activity", "error", err, "user", record.User.ID)
 		}
-		if err := usageStore.Write(ctx, usage.Record{
-			UserID:          record.User.ID,
-			GroupID:         record.User.GroupID,
-			ProviderID:      record.ProviderID,
-			ProviderName:    record.ProviderName,
-			ModelID:         record.Model.ID,
-			ModelName:       record.Model.DisplayName,
-			ModelRef:        record.Model.ModelID,
-			ConversationID:  record.ConversationID,
-			MessageID:       record.MessageID,
-			RequestID:       record.RequestID,
-			InputTokens:     record.Usage.InputTokens,
-			OutputTokens:    record.Usage.OutputTokens,
-			ReasoningTokens: record.Usage.ReasoningTokens,
-			Credits:         record.Credits,
-			Estimated:       record.Usage.Estimated,
-			Status:          usage.Status(record.Status),
-			ErrorCode:       record.ErrorCode,
-			StartedAt:       record.StartedAt.UnixMilli(),
-			FinishedAt:      record.FinishedAt.UnixMilli(),
-		}); err != nil {
-			slog.ErrorContext(ctx, "could not record usage", "error", err, "user", record.User.ID)
+		_, groupMult := quotaService.BillingFor(ctx, record.User)
+		credits := record.Credits
+		costMicros := record.CostMicros
+		if record.Status == chat.StatusError && record.Usage.Total() == 0 && record.Credits == 0 {
+			credits = 0
+			costMicros = 0
+		} else if record.Usage.Total() > 0 {
+			cost := record.Model.CalculateCost(record.Usage, groupMult)
+			credits = cost.Credits
+			costMicros = cost.CostMicros
+		} else {
+			credits = record.Credits * groupMult
+			costMicros = model.UnitsToMicros(credits)
 		}
 
-		// What the turn actually cost, added on top. The reservation taken
-		// before it started is given back separately by the release, so this
-		// is a plain addition and the two can happen in either order.
-		actual := quota.Estimate{Tokens: int64(record.Usage.Total()), Credits: record.Credits}
-		if err := quotaService.SettleTurn(ctx, record.User, actual); err != nil {
-			slog.ErrorContext(ctx, "could not settle quota", "error", err, "user", record.User.ID)
+		// Settle first so the usage ledger records which source funded the turn.
+		actual := quota.Estimate{Tokens: int64(record.Usage.Total()), Credits: credits, CostMicros: costMicros}
+		billingSource, settleErr := quotaService.SettleTurnWithRef(ctx, record.User, actual, record.RequestID)
+		if settleErr != nil {
+			slog.ErrorContext(ctx, "could not settle quota", "error", settleErr, "user", record.User.ID)
+		}
+
+		if err := usageStore.Write(ctx, usage.Record{
+			UserID:                record.User.ID,
+			GroupID:               record.User.GroupID,
+			ProviderID:            record.ProviderID,
+			ProviderName:          record.ProviderName,
+			ModelID:               record.Model.ID,
+			ModelName:             record.Model.DisplayName,
+			ModelRef:              record.Model.ModelID,
+			ConversationID:        record.ConversationID,
+			MessageID:             record.MessageID,
+			RequestID:             record.RequestID,
+			InputTokens:           record.Usage.InputTokens,
+			OutputTokens:          record.Usage.OutputTokens,
+			ReasoningTokens:       record.Usage.ReasoningTokens,
+			CacheReadTokens:       record.Usage.CacheReadTokens,
+			CacheCreationTokens:   record.Usage.CacheCreationTokens,
+			CacheCreation5mTokens: record.Usage.CacheCreation5mTokens,
+			CacheCreation1hTokens: record.Usage.CacheCreation1hTokens,
+			Credits:               credits,
+			CostMicros:            costMicros,
+			BillingSource:         billingSource,
+			Estimated:             record.Usage.Estimated,
+			Status:                usage.Status(record.Status),
+			ErrorCode:             record.ErrorCode,
+			StartedAt:             record.StartedAt.UnixMilli(),
+			FinishedAt:            record.FinishedAt.UnixMilli(),
+		}); err != nil {
+			slog.ErrorContext(ctx, "could not record usage", "error", err, "user", record.User.ID)
 		}
 	}
 	chatService.OnTurn = recordTurn
@@ -522,6 +579,8 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 	chatHandlers.Routes(mux)
 	quotaHandlers := quota.NewHandlers(quotaService)
 	quotaHandlers.Routes(mux)
+	walletHandlers := wallet.NewHandlers(walletStore)
+	walletHandlers.Routes(mux)
 	usageHandlers := usage.NewHandlers(usageStore)
 	usageHandlers.Routes(mux)
 	leaderboardHandlers := leaderboard.NewHandlers(settingsService, usageStore, users, models)
@@ -816,6 +875,8 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 	compatHandlers := compat.NewHandlers(settingsService, users, groups, models, keys, registry)
 	compatHandlers.Guard = guard
 	compatHandlers.OnTurn = recordTurn
+	compatHandlers.BeforeTurn = chatService.CheckBeforeTurn
+	compatHandlers.AfterTurn = chatService.CheckAfterTurn
 	// Read per request, like the browser's, so raising the limit reaches /v1
 	// without a restart.
 	compatHandlers.MaxUploadBytes = func() int64 {
@@ -947,6 +1008,7 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 	adminHandlers.ClientIP = clientIP
 	adminHandlers.Notify = notifyStore
 	adminHandlers.Bonus = bonusStore
+	adminHandlers.Wallet = walletStore
 	adminHandlers.Audit = auditTrail
 	adminHandlers.Checkin = checkinService
 	adminHandlers.SystemBackup = instanceBackup
@@ -961,7 +1023,8 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 	adminHandlers.SetPluginGate(pluginGate)
 	inviteHandlers.SetPluginGate(pluginGate)
 	host := &plugin.Host{
-		DB: db, Settings: settingsService, Users: users, Security: securityLog,
+		DB: db, Settings: settingsService, Users: users, Groups: groups,
+		Wallet: walletStore, Chat: chatService, Security: securityLog,
 		Notify: notifyStore, Cards: cards, Bonus: bonusStore,
 		Auth: authService, AuthHandlers: authHandlers,
 		OAuth: oauthService, OAuthHandlers: oauthHandlers,
@@ -1017,6 +1080,7 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 	apiKeyHandlers.Routes(consoleAPI)
 	chatHandlers.Routes(consoleAPI)
 	quotaHandlers.Routes(consoleAPI)
+	walletHandlers.Routes(consoleAPI)
 	usageHandlers.Routes(consoleAPI)
 	cardHandlers.Routes(consoleAPI)
 	bonusHandlers.Routes(consoleAPI)
@@ -1283,8 +1347,8 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 		// on the wire rather than what the handler produced. Outside
 		// everything that writes a body, so there is one place that decides.
 		httpx.Compress(),
-		httpx.SecurityHeaders(cfg.Dev, web.InlineScriptHashes(), turnstileDrawn, host.Origins),
-		httpx.SameOrigin(cfg.AllowedOrigins),
+		httpx.SecurityHeadersWithPolicy(cfg.Dev, web.InlineScriptHashes(), turnstileDrawn, host.Origins, host.PolicyExtensions),
+		httpx.SameOrigin(cfg.AllowedOrigins, proxyTrust),
 	)
 
 	return &Server{
@@ -1305,6 +1369,7 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 		notify:         notifyStore,
 		audit:          auditTrail,
 		bonus:          bonusStore,
+		wallet:         walletStore,
 		invites:        invites,
 		instanceBackup: instanceBackup,
 		plugins:        plugins,
@@ -1638,6 +1703,15 @@ func (s *Server) sweepTasks() []sweepTask {
 			failure: "could not resolve pending invite rewards",
 			run: func(ctx context.Context) error {
 				return s.invites.RewardPending(ctx, s.auth.VerificationRequired())
+			},
+		},
+		{
+			// Reclaim any wallet holds left behind by a crashed process so
+			// reserved_micros never leaks permanently.
+			failure: "could not reclaim expired wallet holds",
+			run: func(ctx context.Context) error {
+				_, err := s.wallet.ReclaimExpiredHolds(ctx)
+				return err
 			},
 		},
 	}

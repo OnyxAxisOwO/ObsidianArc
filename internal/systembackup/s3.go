@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/adapter"
 )
 
 const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -40,8 +42,15 @@ func NewS3Client(cfg Config) (*S3Client, error) {
 	}
 	// Some storage endpoints complete TCP promptly but take longer than Go's
 	// default ten seconds to finish TLS; otherwise even a healthy upload fails.
+	// Cloud metadata / link-local destinations are refused at dial time.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   adapter.RefuseDestination,
+	}).DialContext
 	transport.TLSHandshakeTimeout = 30 * time.Second
+	transport.ResponseHeaderTimeout = 60 * time.Second
 	return &S3Client{
 		config: cfg, endpoint: endpoint, client: &http.Client{
 			Transport:     transport,
@@ -154,10 +163,15 @@ type listResult struct {
 	NextContinuationToken string         `xml:"NextContinuationToken"`
 }
 
+const maxS3ListPages = 1000
+
 func (c *S3Client) ListObjects(ctx context.Context, prefix string, visit func(listedObject) error) error {
 	token := ""
 	seenTokens := map[string]bool{}
-	for {
+	for pageNum := 0; ; pageNum++ {
+		if pageNum >= maxS3ListPages {
+			return errors.New("storage list exceeded maximum pagination limit")
+		}
 		query := url.Values{"list-type": {"2"}, "prefix": {prefix}}
 		if token != "" {
 			query.Set("continuation-token", token)

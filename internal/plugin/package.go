@@ -270,6 +270,7 @@ func (m *Manager) invoke(ctx context.Context, l *loaded, info wasm.CallInfo, kin
 	if st == nil {
 		st = &callState{}
 	}
+	st.kind = kind
 	defer st.finish()
 	return l.backend.Invoke(ctx, info, kind, arg, out, st)
 }
@@ -331,7 +332,14 @@ func (m *Manager) refreshDescribe(l *loaded) {
 			delete(d.First, key)
 		}
 	}
-	d.Origins = cleanOrigins(l.name, d.Origins)
+	// Only packages that declared a browser half (or a guard whose client-side
+	// script runs in the page) may widen the site-wide Content-Security-Policy.
+	// A zero-UI, zero-guard package cannot silently inject origins into script-src.
+	if l.pkg.Manifest.UI == nil && len(l.pkg.Manifest.Guards) == 0 {
+		d.Origins = nil
+	} else {
+		d.Origins = cleanOrigins(l.name, d.Origins)
+	}
 	l.described.Store(&d)
 }
 

@@ -372,9 +372,8 @@ func (r Reviewer) Review(ctx context.Context, mode Mode, facts Facts) (Verdict, 
 		Model:    spec,
 		System:   instructionFor(mode, customPrompt),
 		Messages: []adapter.Message{question(facts)},
-		// Enough for the object and a sentence. A model that wants to write an
-		// essay is cut off, and a cut-off answer follows the mode's fallback.
-		MaxTokens: 200,
+		// Enough for the verdict JSON plus a concise reason even on verbose models.
+		MaxTokens: 400,
 		Stream:    false,
 	}, func(event adapter.Event) error {
 		if event.Type == adapter.EventDelta {
@@ -422,7 +421,8 @@ func question(facts Facts) adapter.Message {
 // checked on the way in.
 const maxFactChars = 200
 
-var lineBreaks = strings.NewReplacer("\n", " ", "\r", " ", " ", " ", " ", " ")
+var lineBreaks = strings.NewReplacer("\n", " ", "\r", " ", "\u2028", " ", "\u2029", " ")
+var braceSanitizer = strings.NewReplacer("{", "(", "}", ")")
 
 // describe lays the facts out one per line, labelled, with nothing else in
 // the message — no prose the submitted values could be mistaken for.
@@ -433,9 +433,9 @@ func describe(facts Facts) string {
 			value = "(none)"
 		}
 		// Newlines inside a submitted value would let it forge a line of its
-		// own in this list. U+2028 and U+2029 are line breaks to a model even
-		// though they are not to a search for "\n".
-		value = lineBreaks.Replace(value)
+		// own in this list. Braces are neutralized so echoed untrusted fields
+		// cannot interfere with JSON verdict extraction.
+		value = braceSanitizer.Replace(lineBreaks.Replace(value))
 		// Bounded here rather than assumed to be bounded already: the user
 		// agent is a header nothing on this path checks, and a caller that can
 		// put sixty kilobytes into the prompt can push the instructions out of
@@ -468,36 +468,73 @@ func describe(facts Facts) string {
 
 // parse reads the verdict out of whatever came back.
 //
-// Models wrap JSON in prose and in code fences however firmly they are asked
-// not to, so the object is taken from the first brace to the last rather than
-// from the whole string. Anything that still will not parse follows the
-// selected mode's fallback — see the note at the top of the file.
+// Models sometimes wrap JSON in prose or code fences, or echo snippets with
+// stray braces. Scanning balanced JSON object slices rather than blindly taking
+// first '{' to last '}' prevents a single stray brace in prose from breaking
+// parsing and triggering a fallback bypass.
 func parse(raw string) (Verdict, bool) {
-	start := strings.Index(raw, "{")
-	end := strings.LastIndex(raw, "}")
-	if start < 0 || end <= start {
-		return Verdict{}, false
+	tryObject := func(candidate string) (Verdict, bool) {
+		var body struct {
+			Decision *Decision `json:"decision"`
+			Reason   string    `json:"reason"`
+		}
+		if err := json.Unmarshal([]byte(candidate), &body); err != nil {
+			return Verdict{}, false
+		}
+		if body.Decision == nil {
+			return Verdict{}, false
+		}
+		switch *body.Decision {
+		case DecisionAllow, DecisionRestrict, DecisionRefuse:
+			return Verdict{Decision: *body.Decision, Reason: strings.TrimSpace(body.Reason)}, true
+		default:
+			return Verdict{}, false
+		}
 	}
 
-	var body struct {
-		Decision *Decision `json:"decision"`
-		Reason   string    `json:"reason"`
+	// Walk balanced JSON objects respecting string literals and escapes.
+	// Prefer the last valid verdict object if the model thought aloud first.
+	var found Verdict
+	ok := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '{' {
+			continue
+		}
+		depth := 0
+		inString := false
+		escaped := false
+		for j := i; j < len(raw); j++ {
+			c := raw[j]
+			if inString {
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == '"' {
+					inString = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inString = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					if v, valid := tryObject(raw[i : j+1]); valid {
+						found = v
+						ok = true
+					}
+					i = j
+					goto nextObject
+				}
+			}
+		}
+	nextObject:
 	}
-	if err := json.Unmarshal([]byte(raw[start:end+1]), &body); err != nil {
-		return Verdict{}, false
-	}
-	if body.Decision == nil {
-		// An object with no verdict in it is an answer to a different
-		// question, and guessing which way it meant is the one thing this
-		// must not do.
-		return Verdict{}, false
-	}
-	switch *body.Decision {
-	case DecisionAllow, DecisionRestrict, DecisionRefuse:
-		return Verdict{Decision: *body.Decision, Reason: strings.TrimSpace(body.Reason)}, true
-	default:
-		return Verdict{}, false
-	}
+	return found, ok
 }
 
 // clip keeps a log line to one line's worth of somebody else's output.

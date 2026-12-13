@@ -120,9 +120,18 @@ func (h *Handlers) probeAllHealth(w http.ResponseWriter, r *http.Request) error 
 	if !h.probeBudget.Allow("probe") {
 		return httpx.TooManyRequests("probe_cooldown", "All models can be tested once every thirty seconds.")
 	}
-	records, err := h.models.ListAll(ctx, "")
+	allRecords, err := h.models.ListAll(ctx, "")
 	if err != nil {
 		return httpx.Internal(err)
+	}
+	// Image-only models cannot answer a chat "ping" probe; exclude them from
+	// synthetic chat probing so they are not falsely recorded as down.
+	records := make([]model.Model, 0, len(allRecords))
+	for _, record := range allRecords {
+		if record.SupportsImageGen && !record.SupportsChatImageGen {
+			continue
+		}
+		records = append(records, record)
 	}
 	stream, err := httpx.NewSSE(w)
 	if err != nil {
@@ -144,16 +153,32 @@ func (h *Handlers) probeAllHealth(w http.ResponseWriter, r *http.Request) error 
 	}
 	close(jobs)
 
+	workCtx, stopWorkers := context.WithCancel(ctx)
+	defer stopWorkers()
+
 	workers := min(manualProbeWorkers, len(records))
 	for range workers {
 		go func() {
 			for record := range jobs {
 				result := probeOutcome{modelID: record.ID}
+				// Follow routing hops the same way Checker.probe does so routed
+				// alias models test their actual upstream target and provider.
+				target := record
+				if record.RouteToID != "" {
+					routed, routeErr := h.models.ByID(workCtx, record.RouteToID)
+					if routeErr != nil {
+						result.code = "provider_unavailable"
+						result.message = health.Message(routeErr)
+						results <- result
+						continue
+					}
+					target = routed
+				}
 				// The operator switched this provider's key off, so probing through
 				// it would spend credit they stopped and record the refusal as
 				// health evidence. Probing a disabled model stays allowed: that is
 				// the diagnostic an operator asks for before turning it back on.
-				owner, ownerErr := h.providers.ByID(ctx, record.ProviderID)
+				owner, ownerErr := h.providers.ByID(workCtx, target.ProviderID)
 				if ownerErr != nil {
 					result.code = "provider_unavailable"
 					result.message = health.Message(ownerErr)
@@ -165,17 +190,20 @@ func (h *Handlers) probeAllHealth(w http.ResponseWriter, r *http.Request) error 
 					results <- result
 					continue
 				}
-				upstream, resolveErr := h.providers.Resolve(ctx, record.ProviderID)
+				upstream, resolveErr := h.providers.Resolve(workCtx, target.ProviderID)
 				if resolveErr != nil {
 					result.code = "provider_unavailable"
 					result.message = health.Message(resolveErr)
 					results <- result
 					continue
 				}
+				if target.ReasoningStyle != "" {
+					upstream.ReasoningStyle = target.ReasoningStyle
+				}
 
-				probeCtx, cancel := context.WithTimeout(ctx, manualProbeTimeout)
+				probeCtx, cancel := context.WithTimeout(workCtx, manualProbeTimeout)
 				var probeErr error
-				result.latency, probeErr = health.Probe(probeCtx, h.registry, upstream, record.Spec())
+				result.latency, probeErr = health.Probe(probeCtx, h.registry, upstream, target.Spec())
 				cancel()
 				result.ok = probeErr == nil
 				if probeErr != nil {
@@ -188,6 +216,7 @@ func (h *Handlers) probeAllHealth(w http.ResponseWriter, r *http.Request) error 
 	}
 
 	final, err := h.recordProbes(ctx, results, len(records), stream)
+	stopWorkers()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil

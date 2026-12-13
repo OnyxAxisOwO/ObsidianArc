@@ -82,7 +82,7 @@ const PAGES: AdminPageSpec[] = [
   { slug: 'models', label: 'navModels', icon: IconSpark, component: markRaw(AdminModels) },
   { slug: 'availability', label: 'navAvailability', icon: IconPulse, component: markRaw(AdminAvailability) },
   { slug: 'usage', label: 'navUsage', icon: IconChart, component: markRaw(AdminUsage) },
-  { slug: 'bonus', label: 'navBonus', icon: IconGift, component: markRaw(AdminBonus) },
+  { slug: 'bonus', label: 'navBonus', icon: IconGift, component: markRaw(AdminBonus), permission: 'usage' },
   { slug: 'leaderboard', label: 'navLeaderboard', icon: IconTrophy, component: markRaw(AdminLeaderboard) },
   { slug: 'resources', label: 'navResources', icon: IconCpu, component: markRaw(AdminResources) },
   { slug: 'codes', label: 'navCodes', icon: IconKey, component: markRaw(AdminCodes) },

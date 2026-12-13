@@ -34,6 +34,7 @@ const (
 	// per frame. Chunked, so a deadline is per 64 KiB rather than per whole
 	// conversation: a slow reader that is still reading keeps its slot.
 	exportWriteTimeout = 30 * time.Second
+	exportMaxDuration  = 10 * time.Minute
 	exportWriteChunk   = 64 << 10
 
 	// The body of an import is read while the import holds one of four slots,
@@ -142,10 +143,19 @@ func (h *Handlers) export(w http.ResponseWriter, r *http.Request) error {
 	// named only once the body is about to begin: an error response carrying an
 	// attachment name would be saved to disk as the export.
 	if r.URL.Query().Get("format") == "tar" {
-		w.Header().Set("Content-Type", "application/x-tar")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"obsidian-arc-%s-%s.tar\"", safeName(account.Username), time.Now().Format("2006-01-02")))
+		exportCtx, cancelExport := context.WithTimeout(r.Context(), exportMaxDuration)
+		defer cancelExport()
 		rc := http.NewResponseController(w)
-		if err := h.service.exportParts(r.Context(), account, &deadlineWriter{w: w, rc: rc, timeout: exportWriteTimeout}, 32); err != nil {
+		dw := &deadlineWriter{w: w, rc: rc, timeout: exportWriteTimeout, hardDeadline: time.Now().Add(exportMaxDuration)}
+		hw := &lazyHeaderWriter{
+			w: dw,
+			onFirstWrite: func() {
+				w.Header().Set("Content-Type", "application/x-tar")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"obsidian-arc-%s-%s.tar\"", safeName(account.Username), time.Now().Format("2006-01-02")))
+			},
+		}
+		if err := h.service.exportParts(exportCtx, account, hw, 32); err != nil {
 			return err
 		}
 		_ = rc.SetWriteDeadline(time.Time{})
@@ -178,11 +188,29 @@ func (h *Handlers) export(w http.ResponseWriter, r *http.Request) error {
 	// A failed write is left with its deadline in the past: the connection is
 	// broken and the server closes it, so nothing more is sent on it.
 	rc := http.NewResponseController(w)
-	if err := stream.writeTo(r.Context(), &deadlineWriter{w: w, rc: rc, timeout: exportWriteTimeout}); err != nil {
+	exportCtx, cancelExport := context.WithTimeout(r.Context(), exportMaxDuration)
+	defer cancelExport()
+	if err := stream.writeTo(exportCtx, &deadlineWriter{w: w, rc: rc, timeout: exportWriteTimeout, hardDeadline: time.Now().Add(exportMaxDuration)}); err != nil {
 		return err
 	}
 	_ = rc.SetWriteDeadline(time.Time{})
 	return nil
+}
+
+// lazyHeaderWriter sets attachment headers on the first payload byte so early
+// errors before streaming begins still return a clean JSON error response.
+type lazyHeaderWriter struct {
+	w            io.Writer
+	onFirstWrite func()
+	started      bool
+}
+
+func (l *lazyHeaderWriter) Write(p []byte) (int, error) {
+	if !l.started && len(p) > 0 {
+		l.started = true
+		l.onFirstWrite()
+	}
+	return l.w.Write(p)
 }
 
 // deadlineWriter arms a write deadline before each chunk it passes on. A
@@ -190,9 +218,10 @@ func (h *Handlers) export(w http.ResponseWriter, r *http.Request) error {
 // writer) is written to unchanged: the controller reports that it cannot set
 // one, and the write goes ahead.
 type deadlineWriter struct {
-	w       io.Writer
-	rc      *http.ResponseController
-	timeout time.Duration
+	w            io.Writer
+	rc           *http.ResponseController
+	timeout      time.Duration
+	hardDeadline time.Time
 }
 
 func (d *deadlineWriter) Write(p []byte) (int, error) {
@@ -202,7 +231,11 @@ func (d *deadlineWriter) Write(p []byte) (int, error) {
 		if len(chunk) > exportWriteChunk {
 			chunk = chunk[:exportWriteChunk]
 		}
-		_ = d.rc.SetWriteDeadline(time.Now().Add(d.timeout))
+		dl := time.Now().Add(d.timeout)
+		if !d.hardDeadline.IsZero() && dl.After(d.hardDeadline) {
+			dl = d.hardDeadline
+		}
+		_ = d.rc.SetWriteDeadline(dl)
 		n, err := d.w.Write(chunk)
 		written += n
 		if err != nil {
@@ -215,14 +248,20 @@ func (d *deadlineWriter) Write(p []byte) (int, error) {
 
 // The archive importer alternates socket reads and database transactions.
 // An active network deadline during a transaction could expire even when
-// all the bytes needed for the next entry are already waiting.
+// all the bytes needed for the next entry are already waiting; hardDeadline
+// prevents a slowloris trickle from pinning one of the global import slots.
 type archiveBody struct {
 	io.ReadCloser
-	rc *http.ResponseController
+	rc           *http.ResponseController
+	hardDeadline time.Time
 }
 
 func (b *archiveBody) Read(p []byte) (int, error) {
-	_ = b.rc.SetReadDeadline(time.Now().Add(importBodyTimeout))
+	dl := time.Now().Add(importBodyTimeout)
+	if !b.hardDeadline.IsZero() && dl.After(b.hardDeadline) {
+		dl = b.hardDeadline
+	}
+	_ = b.rc.SetReadDeadline(dl)
 	n, err := b.ReadCloser.Read(p)
 	if err == nil || errors.Is(err, io.EOF) {
 		_ = b.rc.SetReadDeadline(time.Time{})
@@ -262,7 +301,7 @@ func (h *Handlers) importDocument(w http.ResponseWriter, r *http.Request) error 
 		// After the handler, net/http may drain remaining bytes directly to
 		// reuse the connection. That read also needs an idle deadline.
 		defer func() { _ = rc.SetReadDeadline(time.Now().Add(importBodyTimeout)) }()
-		r.Body = &archiveBody{ReadCloser: r.Body, rc: rc}
+		r.Body = &archiveBody{ReadCloser: r.Body, rc: rc, hardDeadline: time.Now().Add(importWriteTimeout)}
 	} else {
 		_ = rc.SetReadDeadline(time.Now().Add(importBodyTimeout))
 	}

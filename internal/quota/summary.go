@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/database"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/group"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/wallet"
 )
 
 // WindowUsage is one window as the interface shows it.
@@ -32,8 +34,11 @@ type Summary struct {
 	// left, or what has gone. Carried on the summary rather than fetched
 	// separately, because it is only ever read alongside the numbers it
 	// describes.
-	Display string        `json:"display"`
-	Windows []WindowUsage `json:"windows"`
+	Display           string            `json:"display"`
+	BillingMode       group.BillingMode `json:"billing_mode,omitempty"`
+	BillingMultiplier float64           `json:"billing_multiplier,omitempty"`
+	Wallet            *wallet.Wallet    `json:"wallet,omitempty"`
+	Windows           []WindowUsage     `json:"windows"`
 }
 
 // Display is how the instance phrases an allowance, for a caller that is
@@ -54,6 +59,14 @@ func (s *Service) SummaryFor(ctx context.Context, account user.User) (Summary, e
 		Unlimited: policy.Unlimited(),
 		Display:   s.settings.UsageDisplay(),
 		Windows:   make([]WindowUsage, 0, len(AllowanceWindows)),
+	}
+	if s.groups != nil {
+		summary.BillingMode, summary.BillingMultiplier = s.BillingFor(ctx, account)
+	}
+	if s.wallet != nil {
+		if bal, werr := s.wallet.Balance(ctx, nil, account.ID); werr == nil {
+			summary.Wallet = &bal
+		}
 	}
 	anchor, err := allowanceAnchor(ctx, s.db, account.CreatedAt)
 	if err != nil {

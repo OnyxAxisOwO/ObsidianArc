@@ -295,6 +295,7 @@ function refusalText(failure: ApiError): string {
     case 'provider_key_needed': return t('providerKeyNeeded');
     case 'super_admin_required': return t('providerBaseURLSuperAdmin');
     case 'provider_keys_changed': return t('providerKeysChanged');
+    case 'provider_routed':
     case 'model_routed': return t('providerModelRouted');
     case 'header_name_invalid':
       return t('providerHeaderNameInvalid', { name: String(failure.details['name'] ?? '') });

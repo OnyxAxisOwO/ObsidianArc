@@ -41,15 +41,18 @@ COPY --from=web /src/internal/web/dist/ ./internal/web/dist/
 # so such an image still says when it was built without looking like a tag.
 ARG VERSION=
 ARG TARGETARCH
-# Which plugins the binary carries, as the Makefile's PLUGINS names them. The
-# default matches the Makefile's: none, since this repository ships none. An
-# instance that has plugins lays them over this tree and passes them here.
+# Built-in plugins (commerce, moderation) are compiled in by default via
+# `!core_only`. Pass CORE_ONLY=1 to omit them, and PLUGINS="<name> ..." for
+# any overlaid optional plugins.
 ARG PLUGINS=""
+ARG CORE_ONLY=""
 
 # CGO_ENABLED=0 because the SQLite driver is pure Go: that is what allows a
 # scratch-like final image and a binary that runs anywhere.
 ENV CGO_ENABLED=0
-RUN tags=""; for p in ${PLUGINS}; do tags="$tags plugin_$p"; done; \
+RUN tags=""; \
+    if [ "${CORE_ONLY}" = "1" ]; then tags="core_only"; fi; \
+    for p in ${PLUGINS}; do tags="$tags plugin_$p"; done; \
     GOARCH=${TARGETARCH:-amd64} go build \
       -trimpath -tags "$tags" \
       -ldflags "-s -w -X main.version=${VERSION:-dev-$(date -u +%Y%m%d%H%M%S)}" \

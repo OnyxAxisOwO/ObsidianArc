@@ -935,7 +935,7 @@ func (s *Service) UpdateProfile(ctx context.Context, userID string, in user.Prof
 					var issuedAt int64
 					throttled := false
 					switch err := tx.QueryRow(ctx,
-						`SELECT created_at FROM email_verifications WHERE user_id = ?`, userID).
+						`SELECT created_at FROM email_verifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`, userID).
 						Scan(&issuedAt); {
 					case err == nil:
 						throttled = time.Since(time.UnixMilli(issuedAt)) < maxOutstandingResend
@@ -1215,6 +1215,13 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (user.User, string, 
 		}
 		return user.User{}, "", err
 	}
+	// Tie both username and email logins to the resolved account's own bucket so
+	// alternating between username and email does not double the guess budget.
+	acctAttempt, err := s.limiter.Begin("", "uid:"+account.ID)
+	if err != nil {
+		return user.User{}, "", err
+	}
+	defer acctAttempt.finish(attemptCancelled)
 
 	ok, needsRehash, err := s.hasher.Verify(ctx, hash, in.Password)
 	if errors.Is(err, ErrInvalidHash) {
@@ -1224,6 +1231,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (user.User, string, 
 		// out which accounts sign in with GitHub.
 		s.hasher.DummyVerify(ctx, in.Password)
 		attempt.finish(attemptFailed)
+		acctAttempt.finish(attemptFailed)
 		return user.User{}, "", ErrInvalidCredentials
 	}
 	if err != nil {
@@ -1231,6 +1239,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (user.User, string, 
 	}
 	if !ok {
 		attempt.finish(attemptFailed)
+		acctAttempt.finish(attemptFailed)
 		return user.User{}, "", ErrInvalidCredentials
 	}
 
@@ -1239,6 +1248,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (user.User, string, 
 	if !account.IsActive() {
 		return user.User{}, "", &AccountDisabledError{Reason: account.BanReason}
 	}
+	acctAttempt.finish(attemptSucceeded)
 
 	attempt.finish(attemptSucceeded)
 

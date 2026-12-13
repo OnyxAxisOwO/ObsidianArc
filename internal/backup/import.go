@@ -366,6 +366,18 @@ func (s *Service) importPart(ctx context.Context, account user.User, thread Thre
 		if stored+len(plan.turns) > ceiling {
 			return ErrStorageFull
 		}
+		// Bound conversation rows too: a segmented archive full of 0-message
+		// threads would otherwise bypass stored-message and character ceilings
+		// while inserting unbounded rows into conversations.
+		if *target == "" {
+			var convCount int
+			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM conversations WHERE user_id = ?`, account.ID).Scan(&convCount); err != nil {
+				return err
+			}
+			if convCount >= ceiling || (len(plan.turns) == 0 && convCount >= MaxConversations) {
+				return ErrStorageFull
+			}
+		}
 		if tally.stored+plan.chars > tally.ceiling {
 			return ErrStorageFull
 		}

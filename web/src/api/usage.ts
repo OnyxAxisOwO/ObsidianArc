@@ -35,7 +35,40 @@ export interface UsageSummary {
   unlimited: boolean;
   /** Older builds do not send this; absolute is what they always did. */
   display?: UsageDisplay;
+  billing_mode?: string;
+  billing_multiplier?: number;
+  wallet?: {
+    balance_micros: number;
+    reserved_micros: number;
+    available_micros: number;
+    total_recharged?: number;
+    total_spent?: number;
+    balance: number;
+    available: number;
+  };
   windows: UsageWindow[];
+}
+
+export interface WalletLedgerEntry {
+  id: string;
+  delta_micros: number;
+  delta: number;
+  balance_after: number;
+  balance: number;
+  kind: string;
+  ref_type?: string;
+  ref_id?: string;
+  note?: string;
+  created_at: number;
+}
+
+export async function fetchWalletLedger(
+  limit: number,
+  offset: number,
+): Promise<{ entries: WalletLedgerEntry[]; total: number }> {
+  return api.get<{ entries: WalletLedgerEntry[]; total: number }>(
+    `/api/wallet/ledger?limit=${limit}&offset=${offset}`,
+  );
 }
 
 /**

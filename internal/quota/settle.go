@@ -90,18 +90,62 @@ func settleCounters(
 }
 
 // SettleTurn is Settle for a turn whose reservation may have been paid for,
-// in whole or part, by bonus bars: what the bars cover is charged to them, and
-// only the rest reaches the windows. ctx is the request's, which is where the
-// reservation was noted; a turn with nothing noted — one that was never
-// reserved, or paid for wholly by the windows — settles as Settle does.
+// in whole or part, by bonus bars or prepaid wallet balance.
 func (s *Service) SettleTurn(ctx context.Context, account user.User, actual Estimate) error {
+	_, err := s.SettleTurnWithRef(ctx, account, actual, "")
+	return err
+}
+
+// SettleTurnWithRef settles a completed turn and returns the billing source
+// that funded it ("wallet", "bonus", or "quota").
+func (s *Service) SettleTurnWithRef(ctx context.Context, account user.User, actual Estimate, requestID string) (string, error) {
 	f := takeFunding(ctx)
-	if f == nil || s.bonus == nil {
-		return s.Settle(ctx, account, Estimate{}, actual)
+	if f == nil {
+		return "quota", s.Settle(ctx, account, Estimate{}, actual)
 	}
-	f.mu.Lock()
-	released := f.released
-	f.mu.Unlock()
+	if f.walletHoldID != "" && s.wallet != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if _, err := s.wallet.Settle(ctx, account.ID, f.walletHoldID, actual.micros(), "usage", requestID, f.walletModelID); err != nil {
+			return "wallet", err
+		}
+		f.walletSettled = true
+		// Wallet-funded turns still count toward the per-minute TPM window so
+		// burst rate protection tracks real token volume without charging
+		// rolling allowance windows.
+		if actual.Tokens > 0 {
+			now := time.Now()
+			if _, err := bump(ctx, s.db, scopeKey(account.ID), WindowTPM, bucketStart(WindowTPM, now, 0), 0, actual.Tokens, 0); err != nil {
+				return "wallet", err
+			}
+		}
+		return "wallet", nil
+	}
+	if f.unlimited {
+		now := time.Now()
+		anchor, err := allowanceAnchor(ctx, s.db, account.CreatedAt)
+		if err != nil {
+			return "quota", err
+		}
+		err = s.db.Tx(ctx, func(tx *database.Tx) error {
+			key := scopeKey(account.ID)
+			if actual.Tokens != 0 {
+				if _, err := bump(ctx, tx, key, WindowTPM, bucketStart(WindowTPM, now, 0), 0, actual.Tokens, 0); err != nil {
+					return err
+				}
+			}
+			for _, window := range AllowanceWindows {
+				if _, err := bump(ctx, tx, key, window, bucketStart(window, now, anchor), 1, actual.Tokens, actual.Credits); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		return "quota", err
+	}
+	if s.bonus == nil || len(f.holds) == 0 {
+		return "quota", s.Settle(ctx, account, Estimate{}, actual)
+	}
 
 	// The bars and the windows are charged in one transaction. Split in two, a
 	// failure of the second left the bars charged and the windows never told,
@@ -110,10 +154,24 @@ func (s *Service) SettleTurn(ctx context.Context, account user.User, actual Esti
 	now := time.Now()
 	anchor, err := allowanceAnchor(ctx, s.db, account.CreatedAt)
 	if err != nil {
-		return err
+		return "bonus", err
 	}
-	return s.db.Tx(ctx, func(tx *database.Tx) error {
-		covered, err := s.bonus.Settle(ctx, tx, f.holds, actual.Credits, released)
+
+	// Hold f.mu across the transaction so SettleTurn and Release never race
+	// on whether the bonus holds were already released; lock order with
+	// Release is always guard.mu -> f.mu (SettleTurn never touches guard.mu).
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	alreadyReleased := f.holdsReleased
+
+	var covered float64
+	err = s.db.Tx(ctx, func(tx *database.Tx) error {
+		var err error
+		if alreadyReleased {
+			covered, err = s.bonus.Settle(ctx, tx, f.holds, actual.Credits, true)
+		} else {
+			covered, err = s.bonus.SettleAndRelease(ctx, tx, f.holds, actual.Credits)
+		}
 		if err != nil {
 			return err
 		}
@@ -133,6 +191,14 @@ func (s *Service) SettleTurn(ctx context.Context, account user.User, actual Esti
 		}
 		return settleCounters(ctx, tx, account.ID, now, anchor, carried, credits, minuteOnly)
 	})
+	if err == nil && !alreadyReleased {
+		f.holdsReleased = true
+	}
+	source := "quota"
+	if covered > bonus.Epsilon {
+		source = "bonus"
+	}
+	return source, err
 }
 
 // Release gives a reservation back — for a turn that never ran, and for the
@@ -145,7 +211,8 @@ func (s *Service) SettleTurn(ctx context.Context, account user.User, actual Esti
 func (s *Service) Release(ctx context.Context, userID string, reserved Reservation) error {
 	f := reserved.funding
 	windows := reserved.taken && !reserved.estimate.empty()
-	if !windows && reserved.covered == 0 && f == nil {
+	hasWallet := f != nil && f.walletHoldID != ""
+	if !windows && reserved.covered == 0 && !hasWallet && (f == nil || len(f.holds) == 0) {
 		return nil
 	}
 	// Held until the refund commits, so a second release waits for the first
@@ -158,9 +225,26 @@ func (s *Service) Release(ctx context.Context, userID string, reserved Reservati
 			return nil
 		}
 	}
+	if f != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+	}
+	if hasWallet && !f.walletSettled && s.wallet != nil {
+		if err := s.wallet.Release(ctx, userID, f.walletHoldID); err != nil {
+			return err
+		}
+		f.walletSettled = true
+	}
+	needBonusRefund := f != nil && len(f.holds) > 0 && !f.holdsReleased
+	if !needBonusRefund && !windows && reserved.covered == 0 {
+		if reserved.guard != nil {
+			reserved.guard.released = true
+		}
+		return nil
+	}
 	key := scopeKey(userID)
 	err := s.db.Tx(ctx, func(tx *database.Tx) error {
-		if f != nil {
+		if needBonusRefund {
 			if err := s.bonus.Refund(ctx, tx, f.holds); err != nil {
 				return err
 			}
@@ -181,10 +265,8 @@ func (s *Service) Release(ctx context.Context, userID string, reserved Reservati
 		}
 		return nil
 	})
-	if err == nil && f != nil {
-		f.mu.Lock()
-		f.released = true
-		f.mu.Unlock()
+	if err == nil && needBonusRefund {
+		f.holdsReleased = true
 	}
 	if err == nil && reserved.guard != nil {
 		reserved.guard.released = true

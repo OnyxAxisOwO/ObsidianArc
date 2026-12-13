@@ -12,7 +12,7 @@
 import { computed, nextTick, onMounted, ref } from 'vue';
 import {
   adminApi, emptyPolicy,
-  type AdminModel, type Group, type QuotaLimits, type QuotaPolicy, type QuotaWindowKind,
+  type AdminModel, type BillingMode, type Group, type QuotaLimits, type QuotaPolicy, type QuotaWindowKind,
   type AdminGroupInput,
 } from '@/admin/api';
 import OaBadge from '@/components/OaBadge.vue';
@@ -22,6 +22,7 @@ import OaCellStack from '@/components/OaCellStack.vue';
 import OaFormSection from '@/components/OaFormSection.vue';
 import OaNumberField from '@/components/OaNumberField.vue';
 import OaPanel from '@/components/OaPanel.vue';
+import OaSelectField from '@/components/OaSelectField.vue';
 import OaSwitchField from '@/components/OaSwitchField.vue';
 import OaTable from '@/components/OaTable.vue';
 import OaTextArea from '@/components/OaTextArea.vue';
@@ -76,6 +77,8 @@ const form = ref({
   allowDelete: true,
   allowTerminal: true,
   showExpiry: true,
+  billingMode: 'quota_then_wallet' as BillingMode,
+  billingMultiplier: 1 as number | null,
   sortOrder: 0 as number | null,
   grants: {} as Record<string, 'use' | 'view'>,
   rpm: null as number | null,
@@ -173,6 +176,8 @@ function open(row: Group | null): void {
     allowDelete: row?.allow_delete_conversations ?? true,
     allowTerminal: row?.allow_terminal ?? true,
     showExpiry: row?.show_expiry ?? true,
+    billingMode: row?.billing_mode ?? 'quota_then_wallet',
+    billingMultiplier: row?.billing_multiplier ?? 1,
     sortOrder: row?.sort_order ?? 0,
     grants,
     rpm: policy.rpm,
@@ -268,6 +273,8 @@ async function save(): Promise<void> {
       allow_delete_conversations: form.value.allowDelete,
       allow_terminal: form.value.allowTerminal,
       show_expiry: form.value.showExpiry,
+      billing_mode: form.value.billingMode,
+      billing_multiplier: form.value.billingMultiplier ?? 1,
       sort_order: form.value.sortOrder ?? 0,
       model_ids: modelIDs,
       model_grants: modelGrants,
@@ -455,6 +462,26 @@ onMounted(load);
       v-model="form.showExpiry"
       :label="t('groupShowExpiry')"
       :hint="t('groupShowExpiryHint')"
+    />
+
+    <OaFormSection id="secBilling" :title="t('secBilling')" />
+    <OaSelectField
+      v-model="form.billingMode"
+      :label="t('billingMode')"
+      :options="[
+        { value: 'quota_then_wallet', label: t('billingQuotaThenWallet') },
+        { value: 'wallet_then_quota', label: t('billingWalletThenQuota') },
+        { value: 'quota_only', label: t('billingQuotaOnly') },
+        { value: 'wallet_only', label: t('billingWalletOnly') },
+      ]"
+    />
+    <OaNumberField
+      v-model="form.billingMultiplier"
+      :label="t('billingMultiplier')"
+      :hint="t('billingMultiplierHint')"
+      :min="0.01"
+      :max="1000"
+      :step="0.05"
     />
 
     <OaFormSection id="secAllowance" :title="t('secAllowance')" :hint="t('allowanceHint')" />

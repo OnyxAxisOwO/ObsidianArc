@@ -8,10 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
+	"time"
+
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/adapter"
 )
 
 type WebDAVClient struct {
@@ -28,10 +32,19 @@ func NewWebDAVClient(cfg Config) (*WebDAVClient, error) {
 	if err != nil {
 		return nil, errors.New("webdav URL is invalid")
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   adapter.RefuseDestination,
+	}).DialContext
+	transport.TLSHandshakeTimeout = 30 * time.Second
+	transport.ResponseHeaderTimeout = 60 * time.Second
 	return &WebDAVClient{
 		config:  cfg,
 		baseURL: parsed,
 		client: &http.Client{
+			Transport:     transport,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}, nil

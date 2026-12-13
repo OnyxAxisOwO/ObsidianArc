@@ -340,19 +340,22 @@ function collect(): Record<string, string> {
       ? ''
       : form.value.reviewPrompt.trim(),
     'oauth.github_enabled': String(form.value.githubEnabled),
-    'oauth.github_client_id': form.value.githubClientID.trim(),
-    // Empty keeps what is stored, the same bargain the Turnstile secret
-    // makes: the field was never shown the secret, so sending its emptiness
-    // back would erase it.
-    'oauth.github_client_secret': form.value.githubSecret.trim(),
+    ...(isSuperAdmin.value ? {
+      'oauth.github_client_id': form.value.githubClientID.trim(),
+      'oauth.github_client_secret': form.value.githubSecret.trim(),
+    } : {}),
     'oauth.google_enabled': String(form.value.googleEnabled),
-    'oauth.google_client_id': form.value.googleClientID.trim(),
-    'oauth.google_client_secret': form.value.googleSecret.trim(),
+    ...(isSuperAdmin.value ? {
+      'oauth.google_client_id': form.value.googleClientID.trim(),
+      'oauth.google_client_secret': form.value.googleSecret.trim(),
+    } : {}),
     'oauth.oidc_enabled': String(form.value.oidcEnabled),
     'oauth.oidc_display_name': form.value.oidcDisplayName.trim(),
-    'oauth.oidc_issuer': form.value.oidcIssuer.trim(),
-    'oauth.oidc_client_id': form.value.oidcClientID.trim(),
-    'oauth.oidc_client_secret': form.value.oidcSecret.trim(),
+    ...(isSuperAdmin.value ? {
+      'oauth.oidc_issuer': form.value.oidcIssuer.trim(),
+      'oauth.oidc_client_id': form.value.oidcClientID.trim(),
+      'oauth.oidc_client_secret': form.value.oidcSecret.trim(),
+    } : {}),
     'oauth.oidc_scopes': form.value.oidcScopes.trim(),
     'oauth.oidc_auth_url': form.value.oidcAuthURL.trim(),
     'oauth.oidc_token_url': form.value.oidcTokenURL.trim(),
@@ -1032,12 +1035,14 @@ onMounted(load);
             <div class="oa-provider-head"><IconGithub :size="15" />GitHub</div>
             <OaSwitchField v-model="form.githubEnabled" :label="t('oauthGitHub')" :hint="t('oauthGitHubHint')" />
             <OaTextField
+              v-if="isSuperAdmin"
               v-model="form.githubClientID"
               :label="t('oauthClientID')"
               placeholder="Iv1.…"
               monospace
             />
             <OaTextField
+              v-if="isSuperAdmin"
               v-model="form.githubSecret"
               type="password"
               :label="t('oauthClientSecret')"
@@ -1050,12 +1055,14 @@ onMounted(load);
             <div class="oa-provider-head"><IconGoogle :size="15" />Google</div>
             <OaSwitchField v-model="form.googleEnabled" :label="t('oauthGoogle')" :hint="t('oauthGoogleHint')" />
             <OaTextField
+              v-if="isSuperAdmin"
               v-model="form.googleClientID"
               :label="t('oauthClientID')"
               placeholder="…apps.googleusercontent.com"
               monospace
             />
             <OaTextField
+              v-if="isSuperAdmin"
               v-model="form.googleSecret"
               type="password"
               :label="t('oauthClientSecret')"

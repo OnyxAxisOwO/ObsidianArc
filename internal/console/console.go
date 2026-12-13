@@ -126,6 +126,9 @@ type Session struct {
 	// or the access has ended, and the command stops. Nil means nothing live
 	// stands behind the session, so Actor is all there is.
 	Reauthorize func(ctx context.Context) (user.User, error)
+	// quietAudit suppresses repeated security-event rows on subsequent read-only
+	// watch ticks (watch itself is audited when started).
+	quietAudit bool
 }
 
 // Result is what Execute answers after one line, whatever the command's own
@@ -278,7 +281,9 @@ func (c *Console) runTokens(ctx context.Context, s *Session, out io.Writer, toke
 		code = RenderError(out, s.Colour, rt.effectiveJSON(), runErr)
 	}
 
-	c.recordAudit(ctx, s, cmd, parsed, ok, code)
+	if !s.quietAudit {
+		c.recordAudit(ctx, s, cmd, parsed, ok, code)
+	}
 
 	if errors.Is(runErr, errExit) {
 		return Result{OK: true, Exit: true, Elapsed: elapsed}

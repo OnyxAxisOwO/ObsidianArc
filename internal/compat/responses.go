@@ -16,6 +16,7 @@ package compat
 // had been stored.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -160,7 +161,11 @@ func (h *Handlers) responses(w http.ResponseWriter, r *http.Request, who caller)
 		return err
 	}
 
-	release, err := h.reserve(r.Context(), who, resolved, 1)
+	if err := h.checkBeforeTurn(r.Context(), who, resolved, extractPromptText(request)); err != nil {
+		return err
+	}
+
+	release, err := h.reserveForRequest(r.Context(), who, resolved, request)
 	if err != nil {
 		return err
 	}
@@ -686,6 +691,9 @@ func (h *Handlers) responsesBuffered(
 		return translateUpstream(chatErr)
 	}
 	h.record(r.Context(), who, resolved, requestID, usage, startedAt, chatErr)
+	if err := h.checkAfterTurn(r.Context(), who, resolved, requestID, extractPromptText(request), combineReplyText(thinking.String(), answer.String())); err != nil {
+		return err
+	}
 
 	output := responsesOutput(requestID, thinking.String(), answer.String(), calls, custom)
 	if refusal.Len() > 0 {
@@ -714,27 +722,82 @@ func (h *Handlers) responsesStreamed(
 	startedAt := time.Now()
 	requestID := id.New()
 
-	sse, err := httpx.NewSSE(w)
-	if err != nil {
-		return internalError(err)
-	}
-
-	streamCtx, stopHeartbeat := sse.KeepAlive(r.Context())
-	defer stopHeartbeat()
-	usage := adapter.Usage{}
-	var calls []adapter.ToolCall
-	var refusal strings.Builder
-	var answer strings.Builder
-	var thinking strings.Builder
+	// Defer opening SSE until the first upstream event arrives so pre-stream
+	// provider errors (429/500/502/503) return a real HTTP error status JSON.
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
+	var (
+		sse           *httpx.SSE
+		stopHeartbeat = func() error { return nil }
+		preludeSent   = false
+		usage         adapter.Usage
+		calls         []adapter.ToolCall
+		refusal       strings.Builder
+		answer        strings.Builder
+		thinking      strings.Builder
+	)
+	defer func() { _ = stopHeartbeat() }()
 
 	// Every event carries its position in the stream, which is what a client
 	// resuming or reordering them counts on.
 	sequence := 0
-	emit := func(name string, payload map[string]any) error {
+	openStream := func() error {
+		if sse != nil {
+			return nil
+		}
+		opened, err := httpx.NewSSE(w)
+		if err != nil {
+			return err
+		}
+		sse = opened
+		hbCtx, stopHB := sse.KeepAlive(streamCtx)
+		hbDone := make(chan struct{})
+		go func() {
+			select {
+			case <-hbCtx.Done():
+				cancelStream()
+			case <-hbDone:
+			}
+		}()
+		stopped := false
+		stopHeartbeat = func() error {
+			if stopped {
+				return nil
+			}
+			stopped = true
+			close(hbDone)
+			return stopHB()
+		}
+		return nil
+	}
+	emitRaw := func(name string, payload map[string]any) error {
 		payload["type"] = name
 		payload["sequence_number"] = sequence
 		sequence++
 		return sse.Event(name, payload)
+	}
+	ensurePrelude := func() error {
+		if err := openStream(); err != nil {
+			return err
+		}
+		if preludeSent {
+			return nil
+		}
+		preludeSent = true
+		if err := emitRaw("response.created", map[string]any{
+			"response": responseObject(requestID, label, startedAt, "in_progress", nil, nil, adapter.Usage{}, body),
+		}); err != nil {
+			return err
+		}
+		return emitRaw("response.in_progress", map[string]any{
+			"response": responseObject(requestID, label, startedAt, "in_progress", nil, nil, adapter.Usage{}, body),
+		})
+	}
+	emit := func(name string, payload map[string]any) error {
+		if err := ensurePrelude(); err != nil {
+			return err
+		}
+		return emitRaw(name, payload)
 	}
 
 	// Each open item has its own text and id. The turn-wide answer and thinking
@@ -755,17 +818,6 @@ func (h *Handlers) responsesStreamed(
 	// these, so the final object is the one the stream described.
 	var finished []map[string]any
 	var closeText func() error
-
-	if err := emit("response.created", map[string]any{
-		"response": responseObject(requestID, label, startedAt, "in_progress", nil, nil, adapter.Usage{}, body),
-	}); err != nil {
-		return nil
-	}
-	if err := emit("response.in_progress", map[string]any{
-		"response": responseObject(requestID, label, startedAt, "in_progress", nil, nil, adapter.Usage{}, body),
-	}); err != nil {
-		return nil
-	}
 
 	// The model's thinking. It is an output item like any other, and it closes
 	// before whatever follows it.
@@ -989,6 +1041,29 @@ func (h *Handlers) responsesStreamed(
 	chatErr = representableStop(result, chatErr)
 	usage = usage.Merge(result.Usage)
 
+	defer func() {
+		failure := chatErr
+		if sse != nil {
+			if writeErr := sse.Err(); writeErr != nil {
+				clientGone = true
+				if failure == nil {
+					failure = writeErr
+				}
+			}
+		}
+		h.settleStream(r, who, resolved, requestID, usage, startedAt, failure, clientGone)
+	}()
+	gone := abandoned(clientGone, r, chatErr)
+
+	// Return a proper HTTP status error when the upstream failed before any
+	// streamed event was written to the client.
+	if chatErr != nil && !deliveredRefusal(result, chatErr) && sse == nil {
+		if gone {
+			return nil
+		}
+		return translateUpstream(chatErr)
+	}
+
 	// A provider that could not stream answered all at once, and the answer
 	// still has to reach the client as items. The reasoning is not tied to the
 	// text: a turn that only called a tool may still have reasoned first.
@@ -1026,18 +1101,6 @@ func (h *Handlers) responsesStreamed(
 	_ = closeReasoning()
 	_ = closeText()
 
-	defer func() {
-		failure := chatErr
-		if writeErr := sse.Err(); writeErr != nil {
-			clientGone = true
-			if failure == nil {
-				failure = writeErr
-			}
-		}
-		h.settleStream(r, who, resolved, requestID, usage, startedAt, failure, clientGone)
-	}()
-	gone := abandoned(clientGone, r, chatErr)
-
 	if chatErr != nil && !deliveredRefusal(result, chatErr) {
 		if gone {
 			return nil
@@ -1053,6 +1116,22 @@ func (h *Handlers) responsesStreamed(
 		return nil
 	}
 
+	if err := ensurePrelude(); err != nil {
+		return internalError(err)
+	}
+	if modErr := h.checkAfterTurn(context.WithoutCancel(r.Context()), who, resolved, requestID, extractPromptText(request), combineReplyText(thinking.String(), answer.String())); modErr != nil {
+		var rendered apiError
+		if !asAPIError(modErr, &rendered) {
+			rendered = internalError(modErr)
+		}
+		_ = emit("response.failed", map[string]any{
+			"response": map[string]any{
+				"id": responseID(requestID), "object": "response", "status": "failed",
+				"error": map[string]any{"code": rendered.code, "message": rendered.message},
+			},
+		})
+		return nil
+	}
 	status, incomplete := responsesStatus(result.FinishReason)
 	// `response.incomplete` rather than `response.completed` when the turn
 	// was cut short, because a client that reads only the event that closes

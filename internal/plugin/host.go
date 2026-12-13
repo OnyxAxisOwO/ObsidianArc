@@ -9,7 +9,10 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/auth"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/bonus"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/card"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/chat"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/database"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/group"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/httpx"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/invite"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/notify"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/oauth"
@@ -17,6 +20,7 @@ import (
 	securityevents "github.com/OnyxAxisOwO/ObsidianArc/internal/security"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/wallet"
 )
 
 // Host is the server being assembled, as a plugin's Setup sees it: the core
@@ -32,6 +36,9 @@ type Host struct {
 	DB       *database.DB
 	Settings *settings.Service
 	Users    *user.Store
+	Groups   *group.Store
+	Wallet   *wallet.Store
+	Chat     *chat.Service
 	Security *securityevents.Store
 	Notify   *notify.Store
 	Cards    *card.Store
@@ -101,8 +108,16 @@ type ChallengeProof struct {
 }
 
 type hostShared struct {
-	origins []origin
-	routes  []PublicRoute
+	origins        []origin
+	frameOrigins   []origin
+	formActions    []origin
+	paymentEnabled []policyFlag
+	routes         []PublicRoute
+}
+
+type policyFlag struct {
+	plugin string
+	fn     func() bool
 }
 
 type origin struct {
@@ -158,6 +173,54 @@ func (h *Host) Handle(pattern string, handler http.Handler) {
 func (h *Host) AllowOrigin(fn func() string) {
 	h.share()
 	h.shared.origins = append(h.shared.origins, origin{plugin: h.name, fn: fn})
+}
+
+// AllowFrameOrigin adds a plugin-gated frame-src origin to the CSP when active.
+func (h *Host) AllowFrameOrigin(fn func() string) {
+	h.share()
+	h.shared.frameOrigins = append(h.shared.frameOrigins, origin{plugin: h.name, fn: fn})
+}
+
+// AllowFormAction adds a plugin-gated form-action origin to the CSP when active.
+func (h *Host) AllowFormAction(fn func() string) {
+	h.share()
+	h.shared.formActions = append(h.shared.formActions, origin{plugin: h.name, fn: fn})
+}
+
+// AllowPaymentPolicy lets an enabled plugin permit the browser Payment Request
+// Permissions-Policy directive (e.g. for hosted payment checkout).
+func (h *Host) AllowPaymentPolicy(fn func() bool) {
+	h.share()
+	h.shared.paymentEnabled = append(h.shared.paymentEnabled, policyFlag{plugin: h.name, fn: fn})
+}
+
+// PolicyExtensions aggregates all active plugin CSP/Permissions-Policy widenings.
+func (h *Host) PolicyExtensions() httpx.PolicyExtensions {
+	var ext httpx.PolicyExtensions
+	if h.shared == nil {
+		return ext
+	}
+	for _, o := range h.shared.frameOrigins {
+		if h.Gate.Allows(o.plugin) {
+			if v := o.fn(); v != "" {
+				ext.FrameOrigins = append(ext.FrameOrigins, v)
+			}
+		}
+	}
+	for _, o := range h.shared.formActions {
+		if h.Gate.Allows(o.plugin) {
+			if v := o.fn(); v != "" {
+				ext.FormActions = append(ext.FormActions, v)
+			}
+		}
+	}
+	for _, p := range h.shared.paymentEnabled {
+		if h.Gate.Allows(p.plugin) && p.fn() {
+			ext.AllowPayment = true
+			break
+		}
+	}
+	return ext
 }
 
 // Origins is every origin the enabled plugins currently ask for.

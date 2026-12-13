@@ -59,6 +59,8 @@ type modelImport struct {
 
 	model.Capabilities
 	model.Weights
+	model.Pricing
+	EnablePromptCache bool `json:"enable_prompt_cache"`
 
 	Groups []grantImport `json:"groups"`
 
@@ -399,37 +401,66 @@ func (e modelImport) request(providerID string, grants *[]model.ModelGroupGrant)
 	if e.carries("request_override") {
 		requestOverride = &e.RequestOverride
 	}
+	pricing := e.Pricing
+	var pricingMode *model.PricingMode
+	if e.carries("pricing_mode") {
+		pricingMode = &pricing.PricingMode
+	}
+	var pricingTierMode *model.TierMode
+	if e.carries("pricing_tier_mode") {
+		pricingTierMode = &pricing.PricingTierMode
+	}
+	var pricingTiers *[]model.PricingTier
+	if e.carries("pricing_tiers") {
+		pricingTiers = &pricing.PricingTiers
+	}
+	var enablePromptCache *bool
+	if e.carries("enable_prompt_cache") {
+		enablePromptCache = &e.EnablePromptCache
+	}
 	return modelRequest{
-		ProviderID:           providerID,
-		ModelID:              &e.ModelID,
-		APIName:              &e.APIName,
-		SystemPrompt:         &e.SystemPrompt,
-		DisplayName:          &e.DisplayName,
-		Description:          &e.Description,
-		Avatar:               &e.Avatar,
-		Enabled:              &e.Enabled,
-		Hidden:               &e.Hidden,
-		SortOrder:            &e.SortOrder,
-		RouteToID:            routeToID,
-		ReasoningStyle:       &e.ReasoningStyle,
-		ReasoningTiers:       &e.ReasoningTiers,
-		RequestOverride:      requestOverride,
-		GroupGrants:          grants,
-		SupportsReasoning:    &capabilities.SupportsReasoning,
-		SupportsImages:       &capabilities.SupportsImages,
-		SupportsVision:       &capabilities.SupportsVision,
-		SupportsStreaming:    &capabilities.SupportsStreaming,
-		SupportsSystemPrompt: &capabilities.SupportsSystemPrompt,
-		SupportsTools:        &capabilities.SupportsTools,
-		SupportsImageGen:     &capabilities.SupportsImageGen,
-		SupportsChatImageGen: &capabilities.SupportsChatImageGen,
-		EmulateTools:         &capabilities.EmulateTools,
-		ContextWindow:        &capabilities.ContextWindow,
-		MaxOutputTokens:      &capabilities.MaxOutputTokens,
-		RequestWeight:        weightIfCarried(e, "request_weight", &weights.Request),
-		InputTokenWeight:     weightIfCarried(e, "input_token_weight", &weights.InputToken),
-		OutputTokenWeight:    weightIfCarried(e, "output_token_weight", &weights.OutputToken),
-		ReasoningTokenWeight: weightIfCarried(e, "reasoning_token_weight", &weights.ReasoningToken),
+		ProviderID:            providerID,
+		ModelID:               &e.ModelID,
+		APIName:               &e.APIName,
+		SystemPrompt:          &e.SystemPrompt,
+		DisplayName:           &e.DisplayName,
+		Description:           &e.Description,
+		Avatar:                &e.Avatar,
+		Enabled:               &e.Enabled,
+		Hidden:                &e.Hidden,
+		SortOrder:             &e.SortOrder,
+		RouteToID:             routeToID,
+		ReasoningStyle:        &e.ReasoningStyle,
+		ReasoningTiers:        &e.ReasoningTiers,
+		RequestOverride:       requestOverride,
+		GroupGrants:           grants,
+		SupportsReasoning:     &capabilities.SupportsReasoning,
+		SupportsImages:        &capabilities.SupportsImages,
+		SupportsVision:        &capabilities.SupportsVision,
+		SupportsStreaming:     &capabilities.SupportsStreaming,
+		SupportsSystemPrompt:  &capabilities.SupportsSystemPrompt,
+		SupportsTools:         &capabilities.SupportsTools,
+		SupportsImageGen:      &capabilities.SupportsImageGen,
+		SupportsChatImageGen:  &capabilities.SupportsChatImageGen,
+		EmulateTools:          &capabilities.EmulateTools,
+		ContextWindow:         &capabilities.ContextWindow,
+		MaxOutputTokens:       &capabilities.MaxOutputTokens,
+		RequestWeight:         weightIfCarried(e, "request_weight", &weights.Request),
+		InputTokenWeight:      weightIfCarried(e, "input_token_weight", &weights.InputToken),
+		OutputTokenWeight:     weightIfCarried(e, "output_token_weight", &weights.OutputToken),
+		ReasoningTokenWeight:  weightIfCarried(e, "reasoning_token_weight", &weights.ReasoningToken),
+		PricingMode:           pricingMode,
+		InputPricePerM:        weightIfCarried(e, "input_price_per_m", &pricing.InputPricePerM),
+		OutputPricePerM:       weightIfCarried(e, "output_price_per_m", &pricing.OutputPricePerM),
+		ThinkingPricePerM:     weightIfCarried(e, "thinking_price_per_m", &pricing.ThinkingPricePerM),
+		CacheReadPricePerM:    weightIfCarried(e, "cache_read_price_per_m", &pricing.CacheReadPricePerM),
+		CacheWritePricePerM:   weightIfCarried(e, "cache_write_price_per_m", &pricing.CacheWritePricePerM),
+		CacheWrite1hPricePerM: weightIfCarried(e, "cache_write_1h_price_per_m", &pricing.CacheWrite1hPricePerM),
+		RequestPrice:          weightIfCarried(e, "request_price", &pricing.RequestPrice),
+		PriceMultiplier:       weightIfCarried(e, "price_multiplier", &pricing.PriceMultiplier),
+		PricingTierMode:       pricingTierMode,
+		PricingTiers:          pricingTiers,
+		EnablePromptCache:     enablePromptCache,
 	}
 }
 

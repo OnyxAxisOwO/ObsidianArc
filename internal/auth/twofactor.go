@@ -493,25 +493,33 @@ func (s *Service) BeginTwoFactor(ctx context.Context, account user.User) (TwoFac
 // password, the proof is a sign-in made just now, the same rule provider
 // connect applies: nothing else in a request proves the owner is here.
 func (s *Service) EnableTwoFactor(ctx context.Context, userID, password, code, keepSessionID, ip, userAgent string) ([]string, user.User, error) {
+	codes, updated, _, err := s.enableTwoFactor(ctx, userID, password, code, keepSessionID, ip, userAgent, false)
+	return codes, updated, err
+}
+
+func (s *Service) enableTwoFactor(ctx context.Context, userID, password, code, keepSessionID, ip, userAgent string, rotateSession bool) ([]string, user.User, string, error) {
 	if !s.TwoFactorAvailable() {
-		return nil, user.User{}, ErrTwoFactorUnavailable
+		return nil, user.User{}, "", ErrTwoFactorUnavailable
 	}
 	// Before the transaction, because it is an Argon2 verification. The hash it
 	// checked against is read again under the row lock below.
 	checkedHash, err := s.confirmNewSignIn(ctx, userID, password, keepSessionID)
 	if err != nil {
-		return nil, user.User{}, err
+		return nil, user.User{}, "", err
 	}
 	codes := totp.RecoveryCodes()
 	digests, err := s.recoveryDigests(codes)
 	if err != nil {
-		return nil, user.User{}, err
+		return nil, user.User{}, "", err
 	}
 	if s.hooks.beforeEnableWrite != nil {
 		s.hooks.beforeEnableWrite()
 	}
 
-	var updated user.User
+	var (
+		updated  user.User
+		newToken string
+	)
 	now := time.Now()
 	err = s.db.Tx(ctx, func(tx *database.Tx) error {
 		if err := lockAccount(ctx, tx, userID); err != nil {
@@ -577,29 +585,40 @@ func (s *Service) EnableTwoFactor(ctx context.Context, userID, password, code, k
 			now.UnixMilli(), now.UnixMilli(), userID); err != nil {
 			return fmt.Errorf("auth: mark two-step on: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = ? AND id <> ?`,
-			userID, keepSessionID); err != nil {
-			return fmt.Errorf("auth: revoke other sessions: %w", err)
-		}
 		// The code just typed is as good a proof as the backoffice's door
 		// asks for, so the session that typed it walks straight in rather
 		// than being asked for another one a second later — bound to where
 		// it typed it, as a visit through the door is, or the operator's
 		// network and browser switches would end it on the next request.
-		if _, err := tx.Exec(ctx,
-			`UPDATE sessions SET backoffice_at = ?, backoffice_ip = ?, backoffice_ua = ? WHERE id = ?`,
-			now.UnixMilli(), ip, text.Truncate(userAgent, MaxUserAgentChars), keepSessionID); err != nil {
-			return fmt.Errorf("auth: open the backoffice visit: %w", err)
+		if keepSessionID != "" {
+			if _, err := tx.Exec(ctx,
+				`UPDATE sessions SET backoffice_at = ?, backoffice_ip = ?, backoffice_ua = ? WHERE id = ?`,
+				now.UnixMilli(), ip, text.Truncate(userAgent, MaxUserAgentChars), keepSessionID); err != nil {
+				return fmt.Errorf("auth: open the backoffice visit: %w", err)
+			}
+		}
+		retainID := keepSessionID
+		if rotateSession && keepSessionID != "" {
+			token, rerr := s.sessions.Reissue(ctx, tx, userID, keepSessionID)
+			if rerr != nil {
+				return rerr
+			}
+			newToken = token
+			retainID = HashToken(token)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = ? AND id <> ?`,
+			userID, retainID); err != nil {
+			return fmt.Errorf("auth: revoke other sessions: %w", err)
 		}
 		account.TwoFactorAt = now.UnixMilli()
 		updated = account
 		return nil
 	})
 	if err != nil {
-		return nil, user.User{}, err
+		return nil, user.User{}, "", err
 	}
 	s.twoFactorEvent(ctx, "enabled", updated, ip)
-	return codes, updated, nil
+	return codes, updated, newToken, nil
 }
 
 // --- proving it ---------------------------------------------------------------

@@ -181,6 +181,9 @@ export function fetchConnections(): Promise<OAuthConnections> {
   return api.get<OAuthConnections>('/api/auth/oauth/connections');
 }
 
-export function disconnectProvider(provider: string): Promise<void> {
-  return api.delete<void>(`/api/auth/oauth/connections/${encodeURIComponent(provider)}`);
+export function disconnectProvider(provider: string, password?: string): Promise<void> {
+  return api.delete<void>(
+    `/api/auth/oauth/connections/${encodeURIComponent(provider)}`,
+    password ? { body: { password } } : undefined,
+  );
 }

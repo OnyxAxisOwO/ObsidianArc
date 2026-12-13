@@ -22,6 +22,32 @@ func requestHasCacheControl(req ChatRequest) bool {
 	return false
 }
 
+// requestUsesExtendedCacheTTL reports whether any cache breakpoint requests a
+// 1-hour ephemeral TTL, which requires Anthropic's extended-cache-ttl beta header.
+func requestUsesExtendedCacheTTL(req ChatRequest) bool {
+	if req.CacheControl != nil && req.CacheControl.TTL == "1h" {
+		return true
+	}
+	for _, part := range req.SystemParts {
+		if part.CacheControl != nil && part.CacheControl.TTL == "1h" {
+			return true
+		}
+	}
+	for _, message := range req.Messages {
+		for _, part := range message.Parts {
+			if part.CacheControl != nil && part.CacheControl.TTL == "1h" {
+				return true
+			}
+		}
+	}
+	for _, tool := range req.Tools {
+		if tool.CacheControl != nil && tool.CacheControl.TTL == "1h" {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateControls rejects controls this adapter cannot honour before any request is billed.
 func ValidateControls(p Provider, req ChatRequest) error {
 	invalid := func(message string) error { return &Error{Kind: ErrorInvalidRequest, Message: message} }

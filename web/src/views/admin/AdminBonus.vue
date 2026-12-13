@@ -458,7 +458,7 @@ async function loadCheckin(): Promise<void> {
 function addRule(): void {
   const n = checkin.value.rules.length + 1;
   const rule: CheckinRuleBody = {
-    id: `m${Date.now().toString(36)}${n}`, title: '', basis: 'streak', days: 7, reward: { kind: 'bonus', bar_id: bars.value[0]?.id ?? '', amount: 1, valid_days: 7 },
+    id: `m${Date.now().toString(36)}${n}`, title: '', basis: 'streak', days: 7, reward: { kind: 'bonus', bar_id: bars.value.find((b) => b.kind !== 'shared')?.id ?? '', amount: 1, valid_days: 7 },
   };
   checkin.value.rules.push(rule);
 }

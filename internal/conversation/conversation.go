@@ -587,6 +587,43 @@ func (s *Store) ForRequest(ctx context.Context, q database.Queryer, userID, conv
 	return messages, nil
 }
 
+// HistoryBytes returns the total character length of usable messages that will
+// precede a turn in conversationID, scoped strictly to userID and excluding
+// messages at or after truncateFromMessageID when rewinding a branch.
+func (s *Store) HistoryBytes(ctx context.Context, userID, conversationID, truncateFromMessageID string) (int64, error) {
+	var (
+		total int64
+		err   error
+	)
+	if truncateFromMessageID != "" {
+		var seq int
+		err = s.db.QueryRow(ctx,
+			`SELECT seq FROM messages WHERE id = ? AND conversation_id = ? AND user_id = ?`,
+			truncateFromMessageID, conversationID, userID).Scan(&seq)
+		if err != nil {
+			if database.IsNotFound(err) {
+				return 0, nil
+			}
+			return 0, fmt.Errorf("conversation: locate truncate point: %w", err)
+		}
+		err = s.db.QueryRow(ctx,
+			`SELECT COALESCE(SUM(LENGTH(content)), 0) FROM messages
+			 WHERE conversation_id = ? AND user_id = ? AND seq < ?
+			   AND NOT (role = ? AND (error <> '' OR content = ''))`,
+			conversationID, userID, seq, RoleAssistant).Scan(&total)
+	} else {
+		err = s.db.QueryRow(ctx,
+			`SELECT COALESCE(SUM(LENGTH(content)), 0) FROM messages
+			 WHERE conversation_id = ? AND user_id = ?
+			   AND NOT (role = ? AND (error <> '' OR content = ''))`,
+			conversationID, userID, RoleAssistant).Scan(&total)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("conversation: history bytes: %w", err)
+	}
+	return total, nil
+}
+
 // requestPictureBatch is how many messages one picture query names.
 const requestPictureBatch = 500
 

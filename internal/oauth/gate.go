@@ -45,7 +45,7 @@ func oidcBindingAllowed(r *http.Request) bool {
 	// this policy is about. A connect call for either is not in the list above,
 	// so it is refused like anything else; the callback completes only a
 	// connection that connect started.
-	return strings.HasPrefix(r.URL.Path, "/api/auth/oauth/callback/oidc")
+	return r.URL.Path == "/api/auth/oauth/callback/oidc"
 }
 
 // BindingGate holds an account this instance requires to link an OpenID

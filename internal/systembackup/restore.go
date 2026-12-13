@@ -3,9 +3,13 @@ package systembackup
 import (
 	"archive/zip"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"sort"
@@ -50,6 +54,16 @@ func PrepareRestore(ctx context.Context, db *database.DB, path string, masterKey
 	}
 	// Before running any SQL the archive brought along, not after.
 	if err := verifyKeyCheck(manifest, masterKey); err != nil {
+		return err
+	}
+	tables, err := tableNames(manifest)
+	if err != nil {
+		return err
+	}
+	if err := validateArchiveEntries(archive, tables); err != nil {
+		return err
+	}
+	if err := verifyArchiveIntegrity(ctx, archive, masterKey); err != nil {
 		return err
 	}
 	carried, err := archivedPackages(ctx, archive, manifest)
@@ -126,6 +140,9 @@ func RestoreArchive(ctx context.Context, db *database.DB, path string, masterKey
 		return err
 	}
 	if err := validateArchiveEntries(archive, tables); err != nil {
+		return err
+	}
+	if err := verifyArchiveIntegrity(ctx, archive, masterKey); err != nil {
 		return err
 	}
 
@@ -241,7 +258,7 @@ func base64Decode(value string) ([]byte, error) {
 const maxArchiveEntries = 10001
 
 func validateArchiveEntries(archive *zip.Reader, tables []string) error {
-	if len(archive.File) != len(tables)+1 {
+	if len(archive.File) != len(tables)+1 && len(archive.File) != len(tables)+2 {
 		return errors.New("system backup: archive has missing or unexpected entries")
 	}
 	if uint64(len(archive.File)) > maxArchiveEntries {
@@ -252,11 +269,21 @@ func validateArchiveEntries(archive *zip.Reader, tables []string) error {
 		expected[archiveEntryPrefix+table+archiveEntrySuffix] = true
 	}
 	var expanded uint64
+	seenIntegrity := false
 	for _, entry := range archive.File {
-		if !expected[entry.Name] || entry.FileInfo().IsDir() || entry.Mode()&os.ModeSymlink != 0 {
+		if entry.FileInfo().IsDir() || entry.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("system backup: unexpected archive entry %q", entry.Name)
 		}
-		delete(expected, entry.Name)
+		if entry.Name == integrityEntryName {
+			if seenIntegrity {
+				return fmt.Errorf("system backup: duplicate archive entry %q", entry.Name)
+			}
+			seenIntegrity = true
+		} else if !expected[entry.Name] {
+			return fmt.Errorf("system backup: unexpected archive entry %q", entry.Name)
+		} else {
+			delete(expected, entry.Name)
+		}
 		if entry.UncompressedSize64 > maxArchiveExpanded-expanded {
 			return errors.New("system backup: expanded archive exceeds the 8 GiB restore limit")
 		}
@@ -264,6 +291,68 @@ func validateArchiveEntries(archive *zip.Reader, tables []string) error {
 	}
 	if len(expected) > 0 {
 		return errors.New("system backup: archive is missing one or more table entries")
+	}
+	return nil
+}
+
+// verifyArchiveIntegrity reads every archive entry under the real 8 GiB
+// uncompressed ceiling and, when an integrity.sig HMAC is present and masterKey
+// is supplied, verifies that no table or manifest entry was tampered with.
+func verifyArchiveIntegrity(ctx context.Context, archive *zip.Reader, masterKey []byte) error {
+	var sigEntry *zip.File
+	for _, entry := range archive.File {
+		if entry.Name == integrityEntryName {
+			sigEntry = entry
+			break
+		}
+	}
+	var budget archiveBudget
+	digests := make(map[string]string, len(archive.File))
+	for _, entry := range archive.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.Name == integrityEntryName {
+			continue
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			return fmt.Errorf("system backup: open %s: %w", entry.Name, err)
+		}
+		hasher := sha256.New()
+		limited := &countingLimitReader{r: rc, budget: &budget, hasher: hasher}
+		_, copyErr := io.Copy(io.Discard, limited)
+		closeErr := rc.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		digests[entry.Name] = hex.EncodeToString(hasher.Sum(nil))
+	}
+	if masterKey == nil {
+		return nil
+	}
+	// When the instance master key is provided, require the integrity HMAC so
+	// an attacker with write access to remote storage cannot strip integrity.sig
+	// to bypass tamper detection.
+	if sigEntry == nil {
+		return errors.New("system backup: archive is missing integrity.sig signature")
+	}
+	rc, err := sigEntry.Open()
+	if err != nil {
+		return fmt.Errorf("system backup: open integrity signature: %w", err)
+	}
+	rawSig, err := io.ReadAll(io.LimitReader(rc, 256))
+	_ = rc.Close()
+	if err != nil {
+		return fmt.Errorf("system backup: read integrity signature: %w", err)
+	}
+	want := computeArchiveMAC(masterKey, digests)
+	got := strings.TrimSpace(string(rawSig))
+	if !hmac.Equal([]byte(got), []byte(want)) {
+		return errors.New("system backup: archive integrity check failed; the backup file may have been tampered with")
 	}
 	return nil
 }

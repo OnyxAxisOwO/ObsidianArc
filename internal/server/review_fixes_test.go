@@ -111,10 +111,12 @@ func TestEnrollingBindsTheVisitItOpens(t *testing.T) {
 		Secret string `json:"secret"`
 	}](t, setup).Secret
 	code, _ := totp.Code(secret, totp.Step(time.Now()))
-	if response := in.doFrom(ip, browser, http.MethodPost, "/api/profile/two-factor/enable",
-		map[string]string{"code": code, "current_password": member.password}, member); response.Code != http.StatusOK {
+	response := in.doFrom(ip, browser, http.MethodPost, "/api/profile/two-factor/enable",
+		map[string]string{"code": code, "current_password": member.password}, member)
+	if response.Code != http.StatusOK {
 		t.Fatalf("enable: %d %s", response.Code, response.Body.String())
 	}
+	member.cookie = sessionFrom(t, response).cookie
 	if code := in.doFrom(ip, browser, http.MethodGet, "/api/admin/dashboard", nil, member).Code; code != http.StatusOK {
 		t.Fatalf("the visit enrolling opened was ended by its own next request: %d", code)
 	}

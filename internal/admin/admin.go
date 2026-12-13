@@ -49,6 +49,7 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/usage"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/usercheck"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/wallet"
 )
 
 type Handlers struct {
@@ -99,6 +100,8 @@ type Handlers struct {
 	Notify *notify.Store
 	// The bonus bars; nil on a server built without them, which answers 404.
 	Bonus *bonus.Store
+	// Prepaid wallets; nil on a server built without them, which answers 404.
+	Wallet *wallet.Store
 	// The administrators' audit trail. Set by the wiring; nil records
 	// nothing and leaves the trail's own routes unmounted.
 	Audit *audit.Store
@@ -335,6 +338,10 @@ func (h *Handlers) Routes(mux *http.ServeMux) {
 	mux.Handle("DELETE /api/admin/users/{id}/sessions", protected("users", h.revokeAllUserSessions))
 	mux.Handle("GET /api/admin/users/{id}/conversations", protected("users", h.userConversations))
 	mux.Handle("GET /api/admin/users/{id}/conversations/{conversation}", protected("users", h.userTranscript))
+	if h.Wallet != nil {
+		mux.Handle("GET /api/admin/users/{id}/wallet", protected("users", h.userWallet))
+		mux.Handle("POST /api/admin/users/{id}/wallet/adjust", protected("users", h.adjustUserWallet))
+	}
 
 	mux.Handle("GET /api/admin/groups", protected("groups", h.listGroups))
 	mux.Handle("POST /api/admin/groups", protected("groups", h.createGroup))

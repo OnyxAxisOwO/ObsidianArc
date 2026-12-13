@@ -4,12 +4,14 @@ import (
 	"archive/zip"
 	"bufio"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"sort"
@@ -22,9 +24,11 @@ import (
 )
 
 const (
-	archiveFormat      = 1
-	archiveKeyPurpose  = "obsidian-arc/system-backup-key-check"
-	archiveKeySentinel = "Obsidian Arc instance backup key check v1"
+	archiveFormat         = 1
+	archiveKeyPurpose     = "obsidian-arc/system-backup-key-check"
+	archiveKeySentinel    = "Obsidian Arc instance backup key check v1"
+	archiveIntegrityLabel = "obsidian-arc/system-backup-integrity-v1"
+	integrityEntryName    = "integrity.sig"
 	// Twice the largest attachment an operator may configure
 	// (settings.MaxAttachmentCeilingMB): a blob travels base64-encoded, which
 	// inflates it by a third, and the JSONL wrapper adds a little more. At
@@ -154,9 +158,28 @@ func writeArchive(ctx context.Context, db *database.DB, output *os.File, masterK
 		if _, err := entry.Write(manifestBytes); err != nil {
 			return fmt.Errorf("system backup: write archive manifest: %w", err)
 		}
+		digests := make(map[string]string, len(filtered)+1)
+		manifestSum := sha256.Sum256(manifestBytes)
+		digests[manifestEntryName] = hex.EncodeToString(manifestSum[:])
+
 		for i, table := range filtered {
-			if err := writeTable(ctx, snapshot, archive, table, manifest.Tables[i].Columns, &budget); err != nil {
+			sum, err := writeTable(ctx, snapshot, archive, table, manifest.Tables[i].Columns, &budget)
+			if err != nil {
 				return err
+			}
+			digests[archiveEntryPrefix+table+archiveEntrySuffix] = sum
+		}
+		if len(masterKey) > 0 {
+			sigEntry, err := newZipEntry(archive, integrityEntryName)
+			if err != nil {
+				return err
+			}
+			sig := computeArchiveMAC(masterKey, digests) + "\n"
+			if err := budget.add(uint64(len(sig))); err != nil {
+				return err
+			}
+			if _, err := sigEntry.Write([]byte(sig)); err != nil {
+				return fmt.Errorf("system backup: write integrity signature: %w", err)
 			}
 		}
 		return nil
@@ -188,12 +211,14 @@ func newZipEntry(archive *zip.Writer, name string) (io.Writer, error) {
 	return entry, nil
 }
 
-func writeTable(ctx context.Context, q database.Queryer, archive *zip.Writer, table string, columns []string, budget *archiveBudget) error {
+func writeTable(ctx context.Context, q database.Queryer, archive *zip.Writer, table string, columns []string, budget *archiveBudget) (string, error) {
 	entryName := archiveEntryPrefix + table + archiveEntrySuffix
 	entry, err := newZipEntry(archive, entryName)
 	if err != nil {
-		return err
+		return "", err
 	}
+	hasher := sha256.New()
+	writer := io.MultiWriter(entry, hasher)
 	quotedColumns := make([]string, len(columns))
 	for i, column := range columns {
 		quotedColumns[i] = `"` + column + `"`
@@ -209,13 +234,13 @@ func writeTable(ctx context.Context, q database.Queryer, archive *zip.Writer, ta
 	}
 	rows, err := q.Query(ctx, query, args...)
 	if err != nil {
-		return fmt.Errorf("system backup: read table %s: %w", table, err)
+		return "", fmt.Errorf("system backup: read table %s: %w", table, err)
 	}
 	defer rows.Close()
 
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
-			return err
+			return "", err
 		}
 		values := make([]any, len(columns))
 		dest := make([]any, len(columns))
@@ -223,37 +248,91 @@ func writeTable(ctx context.Context, q database.Queryer, archive *zip.Writer, ta
 			dest[i] = &values[i]
 		}
 		if err := rows.Scan(dest...); err != nil {
-			return fmt.Errorf("system backup: scan table %s: %w", table, err)
+			return "", fmt.Errorf("system backup: scan table %s: %w", table, err)
 		}
 		encoded := make([]archiveCell, len(values))
 		for i, value := range values {
 			encoded[i], err = encodeCell(value)
 			if err != nil {
-				return fmt.Errorf("system backup: encode %s.%s: %w", table, columns[i], err)
+				return "", fmt.Errorf("system backup: encode %s.%s: %w", table, columns[i], err)
 			}
 		}
 		row, err := json.Marshal(encoded)
 		if err != nil {
-			return fmt.Errorf("system backup: encode table %s: %w", table, err)
+			return "", fmt.Errorf("system backup: encode table %s: %w", table, err)
 		}
 		if len(row)+1 > maxArchiveRowBytes {
-			return fmt.Errorf("system backup: a row in %s exceeds the %d MiB row limit", table, maxArchiveRowBytes>>20)
+			return "", fmt.Errorf("system backup: a row in %s exceeds the %d MiB row limit", table, maxArchiveRowBytes>>20)
 		}
 		row = append(row, '\n')
 		if err := budget.add(uint64(len(row))); err != nil {
-			return err
+			return "", err
 		}
-		if _, err := entry.Write(row); err != nil {
+		if _, err := writer.Write(row); err != nil {
 			if errors.Is(err, ErrArchiveTooLarge) {
-				return ErrArchiveTooLarge
+				return "", ErrArchiveTooLarge
 			}
-			return fmt.Errorf("system backup: write table %s: %w", table, err)
+			return "", fmt.Errorf("system backup: write table %s: %w", table, err)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("system backup: read table %s: %w", table, err)
+		return "", fmt.Errorf("system backup: read table %s: %w", table, err)
 	}
-	return nil
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// computeArchiveMAC produces an HMAC-SHA256 over the sorted entry digests,
+// authenticated with a key derived from masterKey so tampering with any JSONL
+// table or manifest entry on remote S3/WebDAV storage is detected before restore.
+func computeArchiveMAC(masterKey []byte, digests map[string]string) string {
+	keyHash := sha256.Sum256(append([]byte(archiveIntegrityLabel+"\x00"), masterKey...))
+	mac := hmac.New(sha256.New, keyHash[:])
+	names := make([]string, 0, len(digests))
+	for name := range digests {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		_, _ = mac.Write([]byte(name))
+		_, _ = mac.Write([]byte{0})
+		_, _ = mac.Write([]byte(digests[name]))
+		_, _ = mac.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// countingLimitReader tracks actual decompressed bytes across entries so a ZIP
+// bomb with forged central-directory UncompressedSize64 cannot bypass the 8 GiB limit.
+type countingLimitReader struct {
+	r      io.Reader
+	budget *archiveBudget
+	hasher hash.Hash
+}
+
+func (c *countingLimitReader) Read(p []byte) (int, error) {
+	rem := maxArchiveExpanded - c.budget.expanded
+	if rem == 0 {
+		// Probe 1 byte to distinguish exact fit from overflow.
+		var probe [1]byte
+		n, err := c.r.Read(probe[:])
+		if n > 0 {
+			return 0, errors.New("system backup: expanded archive exceeds the 8 GiB restore limit")
+		}
+		return 0, err
+	}
+	if uint64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := c.r.Read(p)
+	if n > 0 {
+		if addErr := c.budget.add(uint64(n)); addErr != nil {
+			return 0, addErr
+		}
+		if c.hasher != nil {
+			_, _ = c.hasher.Write(p[:n])
+		}
+	}
+	return n, err
 }
 
 func encodeCell(value any) (archiveCell, error) {
@@ -419,12 +498,18 @@ func entryTableName(name string) (string, bool) {
 }
 
 func scanArchiveRows(ctx context.Context, file *zip.File, columns int, visit func([]archiveCell) error) error {
+	var budget archiveBudget
+	return scanArchiveRowsBounded(ctx, file, columns, &budget, visit)
+}
+
+func scanArchiveRowsBounded(ctx context.Context, file *zip.File, columns int, budget *archiveBudget, visit func([]archiveCell) error) error {
 	reader, err := file.Open()
 	if err != nil {
 		return fmt.Errorf("system backup: open %s: %w", file.Name, err)
 	}
 	defer reader.Close()
-	scanner := bufio.NewScanner(reader)
+	limited := &countingLimitReader{r: reader, budget: budget}
+	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 64*1024), maxArchiveRowBytes)
 	line := 0
 	for scanner.Scan() {

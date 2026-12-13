@@ -76,6 +76,10 @@ func (h *Handlers) createApp(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (h *Handlers) updateApp(w http.ResponseWriter, r *http.Request) error {
+	appID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
 	var body appRequest
 	if err := httpx.DecodeJSON(w, r, &body, 16*1024); err != nil {
 		return err
@@ -90,7 +94,7 @@ func (h *Handlers) updateApp(w http.ResponseWriter, r *http.Request) error {
 	if body.Scopes != nil {
 		update.Scopes = &body.Scopes
 	}
-	record, err := h.apps.UpdateApp(r.Context(), r.PathValue("id"), update, auth.MustUser(r.Context()).IsSuperAdmin())
+	record, err := h.apps.UpdateApp(r.Context(), appID, update, auth.MustUser(r.Context()).IsSuperAdmin())
 	if err != nil {
 		return applicationError(err)
 	}
@@ -102,7 +106,11 @@ func (h *Handlers) updateApp(w http.ResponseWriter, r *http.Request) error {
 // when it was handed over, and taking those back is what disabling the
 // application is for.
 func (h *Handlers) rotateAppSecret(w http.ResponseWriter, r *http.Request) error {
-	secret, err := h.apps.RotateSecret(r.Context(), r.PathValue("id"), auth.MustUser(r.Context()).IsSuperAdmin())
+	appID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	secret, err := h.apps.RotateSecret(r.Context(), appID, auth.MustUser(r.Context()).IsSuperAdmin())
 	if err != nil {
 		return applicationError(err)
 	}
@@ -110,7 +118,11 @@ func (h *Handlers) rotateAppSecret(w http.ResponseWriter, r *http.Request) error
 }
 
 func (h *Handlers) deleteApp(w http.ResponseWriter, r *http.Request) error {
-	if err := h.apps.DeleteApp(r.Context(), r.PathValue("id"), auth.MustUser(r.Context()).IsSuperAdmin()); err != nil {
+	appID, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	if err := h.apps.DeleteApp(r.Context(), appID, auth.MustUser(r.Context()).IsSuperAdmin()); err != nil {
 		return applicationError(err)
 	}
 	return httpx.NoContent(w)

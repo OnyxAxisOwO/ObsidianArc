@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useResizeObserver } from '@vueuse/core';
 import { assistant, type AssistantAction, type WorkMode } from '@/admin/assistant';
+import { maskLog } from '@/admin/safeMode';
 import ChatThinking from '@/chat/ChatThinking.vue';
 import OaMarkdown from '@/components/OaMarkdown.vue';
 import { copyToClipboard } from '@/chat/markdown';
@@ -122,7 +123,7 @@ onBeforeUnmount(assistant.pause);
               <div class="oa-assistant-action-head"><IconShield :size="15" /><span>{{ t(statuses[action.status]) }}</span></div>
               <pre class="oa-assistant-command">{{ action.line }}</pre>
               <p v-if="action.status === 'pending'" class="oa-field-hint">{{ t(action.readOnly ? 'assistantQueryHint' : 'assistantChangeHint') }}</p>
-              <RuneResult v-if="action.output" :id="action.id" :text="action.output" />
+              <RuneResult v-if="action.output" :id="action.id" :text="maskLog(action.output)" />
               <div v-if="action.status === 'pending'" class="oa-assistant-action-buttons">
                 <OaConfirmButton class="oa-btn primary" :label="t('assistantApprove')" :armed-title="t('assistantApproveConfirm')" :disabled="busy || pending[0]?.id !== action.id" @confirm="assistant.decide(action, true)" />
                 <button type="button" class="oa-btn" :disabled="busy || pending[0]?.id !== action.id" @click="assistant.decide(action, false)">{{ t('assistantReject') }}</button>

@@ -272,6 +272,8 @@ func TestAdminRoutesRequireAnAdministrator(t *testing.T) {
 		{http.MethodGet, "/api/admin/audit", nil},
 		{http.MethodGet, "/api/admin/audit/facets", nil},
 		{http.MethodGet, "/api/admin/audit/01ARZ3NDEKTSV4RRFFQ69G5FAV", nil},
+		{http.MethodGet, "/api/admin/users/01ARZ3NDEKTSV4RRFFQ69G5FAV/wallet", nil},
+		{http.MethodPost, "/api/admin/users/01ARZ3NDEKTSV4RRFFQ69G5FAV/wallet/adjust", map[string]any{"delta": 1}},
 	}
 
 	// The list above is the whole route table, not a sample of it. A new
@@ -313,6 +315,8 @@ func TestUserRoutesRequireASession(t *testing.T) {
 		{http.MethodDelete, "/api/conversations", nil},
 		{http.MethodPost, "/api/chat", map[string]any{"model_id": "x", "content": "hi"}},
 		{http.MethodGet, "/api/usage/me", nil},
+		{http.MethodGet, "/api/wallet", nil},
+		{http.MethodGet, "/api/wallet/ledger", nil},
 		{http.MethodGet, "/api/preferences", nil},
 		{http.MethodPatch, "/api/preferences", map[string]any{"theme": "dark"}},
 		{http.MethodPatch, "/api/profile", map[string]any{"nickname": "x"}},

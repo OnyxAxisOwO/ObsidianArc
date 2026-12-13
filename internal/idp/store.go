@@ -801,7 +801,7 @@ func (s *Store) liveRefreshApp(ctx context.Context, refresh string) (Token, bool
 // refresh token that is presented twice has been copied, so the row is
 // already gone by the time the second attempt arrives and everything issued
 // to that application for that account is revoked.
-func (s *Store) Rotate(ctx context.Context, refresh, access, newRefresh string) (Token, error) {
+func (s *Store) Rotate(ctx context.Context, appID, refresh, access, newRefresh string) (Token, error) {
 	hash := Digest(refresh)
 	var (
 		out    Token
@@ -815,25 +815,21 @@ func (s *Store) Rotate(ctx context.Context, refresh, access, newRefresh string) 
 		)
 		err := tx.QueryRow(ctx,
 			`SELECT id, app_id, user_id, scopes FROM oauth_tokens
-			 WHERE refresh_hash = ? AND revoked = ? AND refresh_expires_at > ?`,
-			hash, false, time.Now().UnixMilli()).
+			 WHERE refresh_hash = ? AND app_id = ? AND revoked = ? AND refresh_expires_at > ?`,
+			hash, appID, false, time.Now().UnixMilli()).
 			Scan(&previous.ID, &previous.AppID, &previous.UserID, &scopes)
 		if err != nil {
 			if database.IsNotFound(err) {
-				// Either it never existed, or it has been spent. A spent token
-				// still within its lifetime is taken as a copy in somebody
-				// else's hands. An expired one is only old: treating it as a
-				// copy revoked the live session beside it, so it is refused and
-				// nothing else is touched. The revocation is acted on after this
-				// transaction rather than inside it: the error below rolls back
-				// everything written here.
-				var appID, userID string
+				// Only treat a revoked token as a replay when it belongs to the
+				// calling application (app_id = ?): submitting App A's spent
+				// token to App B must never revoke App A's active sessions.
+				var foundAppID, userID string
 				if found := tx.QueryRow(ctx,
 					`SELECT app_id, user_id FROM oauth_tokens
-					 WHERE refresh_hash = ? AND revoked = ? AND refresh_expires_at > ?`,
-					hash, true, time.Now().UnixMilli()).
-					Scan(&appID, &userID); found == nil {
-					replay.appID, replay.userID = appID, userID
+					 WHERE refresh_hash = ? AND app_id = ? AND revoked = ? AND refresh_expires_at > ?`,
+					hash, appID, true, time.Now().UnixMilli()).
+					Scan(&foundAppID, &userID); found == nil {
+					replay.appID, replay.userID = foundAppID, userID
 				}
 				return ErrBadToken
 			}
@@ -853,7 +849,8 @@ func (s *Store) Rotate(ctx context.Context, refresh, access, newRefresh string) 
 		}
 
 		// Spend it. The condition is what makes two simultaneous refreshes
-		// resolve to one winner rather than two new pairs.
+		// resolve to one winner rather than two new pairs; the loser sees
+		// affected == 0 and triggers replay revocation for that app+user.
 		result, err := tx.Exec(ctx,
 			`UPDATE oauth_tokens SET revoked = ? WHERE id = ? AND revoked = ?`,
 			true, previous.ID, false)
@@ -861,6 +858,7 @@ func (s *Store) Rotate(ctx context.Context, refresh, access, newRefresh string) 
 			return fmt.Errorf("idp: spend refresh token: %w", err)
 		}
 		if affected, err := result.RowsAffected(); err != nil || affected == 0 {
+			replay.appID, replay.userID = previous.AppID, previous.UserID
 			return ErrBadToken
 		}
 
@@ -879,6 +877,23 @@ func (s *Store) Rotate(ctx context.Context, refresh, access, newRefresh string) 
 		return Token{}, err
 	}
 	return out, nil
+}
+
+// SpendConsentTicket records a consent ticket ID as spent in oauth_states and
+// returns whether this caller was the first to consume it.
+func (s *Store) SpendConsentTicket(ctx context.Context, ticketID string, expiresAt int64) (bool, error) {
+	result, err := s.db.Exec(ctx,
+		`INSERT INTO oauth_states (nonce, expires_at) VALUES (?, ?)
+		 ON CONFLICT (nonce) DO NOTHING`,
+		"idp-consent:"+ticketID, expiresAt)
+	if err != nil {
+		return false, fmt.Errorf("idp: spend consent ticket: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("idp: spend consent ticket: %w", err)
+	}
+	return affected == 1, nil
 }
 
 // Revoke takes back whichever half was presented, along with its other half.

@@ -157,8 +157,10 @@ const passwordLabelLater = useLatestTimeout();
 let failedLoad = '';
 
 async function loadConnections(): Promise<void> {
+  const stamp = sessionStamp();
   try {
     const result = await fetchConnections();
+    if (!isCurrentSession(stamp)) return;
     connections.value = result.connections ?? [];
     providers.value = result.providers ?? [];
     hasPassword.value = result.has_password;
@@ -168,6 +170,7 @@ async function loadConnections(): Promise<void> {
       failedLoad = '';
     }
   } catch (error) {
+    if (!isCurrentSession(stamp)) return;
     const message = apiErrorText(error);
     failedLoad = message;
     connectionFlash.value = message;
@@ -251,10 +254,13 @@ const authorizationFlash = ref('');
 const authorizationsBusy = ref(false);
 
 async function loadAuthorizations(): Promise<void> {
+  const stamp = sessionStamp();
   try {
     const result = await fetchAuthorizations();
+    if (!isCurrentSession(stamp)) return;
     authorizations.value = result.authorizations ?? [];
   } catch (error) {
+    if (!isCurrentSession(stamp)) return;
     authorizationFlash.value = apiErrorText(error);
   }
 }

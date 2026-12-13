@@ -31,36 +31,44 @@ func (h *Handlers) Routes(mux *http.ServeMux) {
 // wiring rather than the choice. A field that is not in this struct cannot be
 // leaked by a screen that forgets to strip it.
 type Public struct {
-	ID              string  `json:"id"`
-	ModelName       string  `json:"model_name"`
-	ConversationID  string  `json:"conversation_id,omitempty"`
-	InputTokens     int     `json:"input_tokens"`
-	OutputTokens    int     `json:"output_tokens"`
-	ReasoningTokens int     `json:"reasoning_tokens"`
-	TotalTokens     int     `json:"total_tokens"`
-	Credits         float64 `json:"credits"`
-	Estimated       bool    `json:"estimated,omitempty"`
-	Status          Status  `json:"status"`
-	ErrorCode       string  `json:"error_code,omitempty"`
-	StartedAt       int64   `json:"started_at"`
-	FinishedAt      int64   `json:"finished_at"`
+	ID                  string  `json:"id"`
+	ModelName           string  `json:"model_name"`
+	ConversationID      string  `json:"conversation_id,omitempty"`
+	InputTokens         int     `json:"input_tokens"`
+	OutputTokens        int     `json:"output_tokens"`
+	ReasoningTokens     int     `json:"reasoning_tokens"`
+	CacheReadTokens     int     `json:"cache_read_tokens,omitempty"`
+	CacheCreationTokens int     `json:"cache_creation_tokens,omitempty"`
+	TotalTokens         int     `json:"total_tokens"`
+	Credits             float64 `json:"credits"`
+	CostMicros          int64   `json:"cost_micros,omitempty"`
+	BillingSource       string  `json:"billing_source,omitempty"`
+	Estimated           bool    `json:"estimated,omitempty"`
+	Status              Status  `json:"status"`
+	ErrorCode           string  `json:"error_code,omitempty"`
+	StartedAt           int64   `json:"started_at"`
+	FinishedAt          int64   `json:"finished_at"`
 }
 
 func toPublic(record Record) Public {
 	return Public{
-		ID:              record.ID,
-		ModelName:       record.ModelName,
-		ConversationID:  record.ConversationID,
-		InputTokens:     record.InputTokens,
-		OutputTokens:    record.OutputTokens,
-		ReasoningTokens: record.ReasoningTokens,
-		TotalTokens:     record.TotalTokens,
-		Credits:         record.Credits,
-		Estimated:       record.Estimated,
-		Status:          record.Status,
-		ErrorCode:       record.ErrorCode,
-		StartedAt:       record.StartedAt,
-		FinishedAt:      record.FinishedAt,
+		ID:                  record.ID,
+		ModelName:           record.ModelName,
+		ConversationID:      record.ConversationID,
+		InputTokens:         record.InputTokens,
+		OutputTokens:        record.OutputTokens,
+		ReasoningTokens:     record.ReasoningTokens,
+		CacheReadTokens:     record.CacheReadTokens,
+		CacheCreationTokens: record.CacheCreationTokens,
+		TotalTokens:         record.TotalTokens,
+		Credits:             record.Credits,
+		CostMicros:          record.CostMicros,
+		BillingSource:       record.BillingSource,
+		Estimated:           record.Estimated,
+		Status:              record.Status,
+		ErrorCode:           record.ErrorCode,
+		StartedAt:           record.StartedAt,
+		FinishedAt:          record.FinishedAt,
 	}
 }
 

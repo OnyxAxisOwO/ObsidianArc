@@ -957,6 +957,9 @@ type groupRequest struct {
 	AllowTerminal            *bool `json:"allow_terminal"`
 	ShowExpiry               *bool `json:"show_expiry"`
 
+	BillingMode       *group.BillingMode `json:"billing_mode"`
+	BillingMultiplier *float64           `json:"billing_multiplier"`
+
 	SortOrder   *int                `json:"sort_order"`
 	ModelIDs    *[]string           `json:"model_ids"`
 	ModelGrants *[]model.GroupGrant `json:"model_grants"`
@@ -1015,6 +1018,12 @@ func (h *Handlers) createGroup(w http.ResponseWriter, r *http.Request) error {
 	in.AllowDeleteConversations = body.AllowDeleteConversations == nil || *body.AllowDeleteConversations
 	in.AllowTerminal = body.AllowTerminal == nil || *body.AllowTerminal
 	in.ShowExpiry = body.ShowExpiry == nil || *body.ShowExpiry
+	if body.BillingMode != nil {
+		in.BillingMode = *body.BillingMode
+	}
+	if body.BillingMultiplier != nil {
+		in.BillingMultiplier = *body.BillingMultiplier
+	}
 	if body.SortOrder != nil {
 		in.SortOrder = *body.SortOrder
 	}
@@ -1091,6 +1100,8 @@ func (h *Handlers) updateGroup(w http.ResponseWriter, r *http.Request) error {
 			AllowDeleteConversations: body.AllowDeleteConversations,
 			AllowTerminal:            body.AllowTerminal,
 			ShowExpiry:               body.ShowExpiry,
+			BillingMode:              body.BillingMode,
+			BillingMultiplier:        body.BillingMultiplier,
 			SortOrder:                body.SortOrder,
 		})
 		if err != nil {
@@ -1194,6 +1205,8 @@ func translateGroupError(err error) error {
 		return httpx.Conflict("group_exists", "A group with that name already exists.")
 	case errors.Is(err, group.ErrInvalidName):
 		return httpx.BadRequestCode("group_name_length", "Name must be 1-40 characters.")
+	case errors.Is(err, group.ErrInvalidBillingMode):
+		return httpx.BadRequestCode("group_billing_mode_invalid", "Billing mode must be quota_only, wallet_only, quota_then_wallet or wallet_then_quota.")
 	case errors.Is(err, group.ErrDeleteDefault), errors.Is(err, group.ErrUnsetDefault):
 		return httpx.Conflict("default_group", "Make another group the default first.")
 	case errors.Is(err, group.ErrDeleteLast):

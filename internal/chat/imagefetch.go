@@ -43,12 +43,18 @@ var reservedRanges = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
 	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"),
 	// IPv4-compatible (::a.b.c.d, deprecated and never routed). ::7f00:1 is
 	// 127.0.0.1 written this way, and none of the predicates above see it as
 	// loopback. It also covers the unspecified address ::.
 	netip.MustParsePrefix("::/96"),
+	// IPv4-translated (RFC 2765) and Teredo (RFC 4380).
+	netip.MustParsePrefix("::ffff:0:0:0/96"),
+	netip.MustParsePrefix("2001::/32"),
 	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("2001:db8::/32"),
 	// RFC 8215: NAT64 for private IPv4, which no public address is written in.
@@ -217,13 +223,19 @@ func publicAddrFor(ctx context.Context, host string) (netip.Addr, error) {
 			return netip.Addr{}, errImagePrivate
 		}
 	}
-	return addresses[0].Unmap(), nil
+	return addresses[0].Unmap().WithZone(""), nil
 }
 
 func publicAddr(address netip.Addr) bool {
+	// Reject IPv6 zone-scoped literals outright: a public internet address
+	// never carries a local interface zone, and netip.Prefix.Contains returns
+	// false whenever a zone is set.
+	if address.Zone() != "" {
+		return false
+	}
 	// An IPv4 address written as ::ffff:127.0.0.1 is the same address, and
 	// only the unmapped form answers the predicates correctly.
-	address = address.Unmap()
+	address = address.Unmap().WithZone("")
 	if !address.IsValid() {
 		return false
 	}

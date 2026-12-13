@@ -62,6 +62,11 @@ type Identity struct {
 	Login    string
 	Name     string
 	Email    string
+	// Set true only when an OIDC provider supplied an address accepted via
+	// OAuthOIDCTrustEmail without attesting email_verified: true. Such an
+	// address may prefill a new signup but must never auto-link onto an
+	// existing local account.
+	EmailUnverified bool
 }
 
 // Provider is one place people already have an account.
@@ -142,6 +147,8 @@ type Credentials struct {
 	Scopes            []string
 	DisplayName       string
 	TrustEmail        bool
+	// Set by callback for OIDC flows so identifyOIDC verifies the id_token nonce.
+	ExpectedNonce string
 }
 
 func (c Credentials) configuredFor(providerID string) bool {
@@ -181,6 +188,9 @@ func (p *Provider) authorise(creds Credentials, redirect, state, challenge strin
 	if p.PKCE && challenge != "" {
 		query.Set("code_challenge", challenge)
 		query.Set("code_challenge_method", "S256")
+	}
+	if p.ID == "oidc" && creds.ExpectedNonce != "" {
+		query.Set("nonce", creds.ExpectedNonce)
 	}
 	// An operator's endpoint may already carry a query (a B2C policy, say), and
 	// a second '?' would fold the first parameter into that value.

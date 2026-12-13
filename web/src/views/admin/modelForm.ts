@@ -3,7 +3,7 @@
 // a field added to one direction and forgotten in the other is the bug this
 // shape invites.
 
-import type { AdminModel, AdminModelInput, Group, ReasoningStyle, ReasoningTier } from '@/admin/api';
+import type { AdminModel, AdminModelInput, Group, PricingMode, PricingTier, ReasoningStyle, ReasoningTier, TierMode } from '@/admin/api';
 
 export interface ModelForm {
   providerID: string;
@@ -41,6 +41,18 @@ export interface ModelForm {
   inputWeight: number | null;
   outputWeight: number | null;
   reasoningWeight: number | null;
+  pricingMode: PricingMode;
+  inputPricePerM: number | null;
+  outputPricePerM: number | null;
+  thinkingPricePerM: number | null;
+  cacheReadPricePerM: number | null;
+  cacheWritePricePerM: number | null;
+  cacheWrite1hPricePerM: number | null;
+  requestPrice: number | null;
+  priceMultiplier: number | null;
+  pricingTierMode: TierMode;
+  pricingTiers: PricingTier[];
+  enablePromptCache: boolean;
 }
 
 /** What the page holds before any panel has been opened. */
@@ -107,6 +119,18 @@ export function formFromModel(
     inputWeight: source?.input_token_weight ?? 1,
     outputWeight: source?.output_token_weight ?? 1,
     reasoningWeight: source?.reasoning_token_weight ?? 1,
+    pricingMode: source?.pricing_mode ?? 'legacy',
+    inputPricePerM: source?.input_price_per_m ?? 0,
+    outputPricePerM: source?.output_price_per_m ?? 0,
+    thinkingPricePerM: source?.thinking_price_per_m ?? -1,
+    cacheReadPricePerM: source?.cache_read_price_per_m ?? -1,
+    cacheWritePricePerM: source?.cache_write_price_per_m ?? -1,
+    cacheWrite1hPricePerM: source?.cache_write_1h_price_per_m ?? -1,
+    requestPrice: source?.request_price ?? 0,
+    priceMultiplier: source?.price_multiplier ?? 1,
+    pricingTierMode: source?.pricing_tier_mode ?? 'flat',
+    pricingTiers: (source?.pricing_tiers ?? []).map((tier) => ({ ...tier })),
+    enablePromptCache: source?.enable_prompt_cache ?? false,
   };
 }
 
@@ -191,6 +215,18 @@ export function modelPayload(form: ModelForm, trimmedOverride: string): AdminMod
     input_token_weight: form.inputWeight ?? 1,
     output_token_weight: form.outputWeight ?? 1,
     reasoning_token_weight: form.reasoningWeight ?? 1,
+    pricing_mode: form.pricingMode,
+    input_price_per_m: form.inputPricePerM ?? 0,
+    output_price_per_m: form.outputPricePerM ?? 0,
+    thinking_price_per_m: form.thinkingPricePerM ?? -1,
+    cache_read_price_per_m: form.cacheReadPricePerM ?? -1,
+    cache_write_price_per_m: form.cacheWritePricePerM ?? -1,
+    cache_write_1h_price_per_m: form.cacheWrite1hPricePerM ?? -1,
+    request_price: form.requestPrice ?? 0,
+    price_multiplier: form.priceMultiplier ?? 1,
+    pricing_tier_mode: form.pricingTierMode,
+    pricing_tiers: form.pricingTiers,
+    enable_prompt_cache: form.enablePromptCache,
     group_grants: Object.entries(form.groupGrants).map(([group_id, access]) => ({ group_id, access })),
   };
 }

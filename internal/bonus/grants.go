@@ -19,6 +19,9 @@ type Target struct {
 	UserIDs []string
 	// Names, as a person types them; case does not matter.
 	Usernames []string
+	// ExcludeAdmins restricts All/GroupID queries to ordinary member accounts so
+	// a delegated administrator cannot grant bonus credits to administrators.
+	ExcludeAdmins bool
 }
 
 // Result is what a grant did. UserIDs is exactly who received a grant, so the
@@ -153,8 +156,12 @@ func (s *Store) recipients(ctx context.Context, q database.Queryer, t Target) ([
 		err  error
 	)
 	switch {
+	case t.All && t.ExcludeAdmins:
+		rows, err = q.Query(ctx, `SELECT id FROM users WHERE role = 'user' ORDER BY id`)
 	case t.All:
 		rows, err = q.Query(ctx, `SELECT id FROM users ORDER BY id`)
+	case t.GroupID != "" && t.ExcludeAdmins:
+		rows, err = q.Query(ctx, `SELECT id FROM users WHERE group_id = ? AND role = 'user' ORDER BY id`, t.GroupID)
 	case t.GroupID != "":
 		rows, err = q.Query(ctx, `SELECT id FROM users WHERE group_id = ? ORDER BY id`, t.GroupID)
 	case len(t.UserIDs) > 0 || len(t.Usernames) > 0:

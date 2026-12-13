@@ -53,6 +53,28 @@ export interface AvailableModel extends ModelCapabilities {
    * instance can warn without publishing a figure.
    */
   unstable?: boolean;
+  pricing?: {
+    pricing_mode: string;
+    input_price_per_m: number;
+    output_price_per_m: number;
+    thinking_price_per_m: number;
+    cache_read_price_per_m: number;
+    cache_write_price_per_m: number;
+    cache_write_1h_price_per_m: number;
+    request_price: number;
+    price_multiplier: number;
+    pricing_tier_mode: string;
+    pricing_tiers?: Array<{
+      up_to_tokens: number;
+      input_price_per_m: number;
+      output_price_per_m: number;
+      thinking_price_per_m?: number;
+      cache_read_price_per_m?: number;
+      cache_write_price_per_m?: number;
+      cache_write_1h_price_per_m?: number;
+      multiplier?: number;
+    }>;
+  };
 }
 
 /**

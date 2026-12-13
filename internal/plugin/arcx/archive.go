@@ -186,9 +186,13 @@ func Parse(data []byte) (*Package, error) {
 		case name == pkg.Manifest.Backend:
 			pkg.Backend = body
 		case dir == "web" && rest != "":
-			kind, ok := assetTypes[strings.ToLower(path.Ext(name))]
+			ext := strings.ToLower(path.Ext(name))
+			kind, ok := assetTypes[ext]
 			if !ok {
 				return nil, invalid("%s: web files may be %s", name, assetExtensions())
+			}
+			if pkg.Manifest.UI == nil && (ext == ".js" || ext == ".mjs") {
+				return nil, invalid("%s: JavaScript assets require a ui entry in manifest.json", name)
 			}
 			pkg.Web[name] = File{Body: body, Type: kind}
 		case (dir == "migrations" || dir == "purge") && rest != "" && !strings.Contains(rest, "/"):

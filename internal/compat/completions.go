@@ -16,6 +16,7 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/httpx"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/id"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/model"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/quota"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/reqlog"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
 )
@@ -130,7 +131,11 @@ func (h *Handlers) completions(w http.ResponseWriter, r *http.Request, who calle
 		return err
 	}
 
-	release, err := h.reserve(r.Context(), who, resolved, 1)
+	if err := h.checkBeforeTurn(r.Context(), who, resolved, extractPromptText(request)); err != nil {
+		return err
+	}
+
+	release, err := h.reserveForRequest(r.Context(), who, resolved, request)
 	if err != nil {
 		return err
 	}
@@ -178,6 +183,15 @@ func (h *Handlers) authorize(r *http.Request, who caller, wanted string) (model.
 // reserve takes the spend check. Called after the request has been read, so a
 // body that was never going to be answered does not hold an allowance while
 // it is refused.
+func (h *Handlers) reserveForRequest(ctx context.Context, who caller, resolved model.Resolved, req adapter.ChatRequest) (func(), error) {
+	ctx = quota.WithEstimateHint(ctx, quota.EstimateHint{
+		PromptTokens:    adapter.EstimatePrompt(req),
+		MaxOutputTokens: req.MaxTokens,
+		ReasoningBudget: req.Reasoning.Budget,
+	})
+	return h.reserve(ctx, who, resolved, 1)
+}
+
 func (h *Handlers) reserve(ctx context.Context, who caller, resolved model.Resolved, pictures int) (func(), error) {
 	if h.Guard == nil {
 		return func() {}, nil
@@ -250,6 +264,9 @@ func (h *Handlers) buffered(
 		return translateUpstream(chatErr)
 	}
 	h.record(r.Context(), who, resolved, requestID, usage, startedAt, chatErr)
+	if err := h.checkAfterTurn(r.Context(), who, resolved, requestID, extractPromptText(request), combineReplyText(reasoning.String(), answer.String())); err != nil {
+		return err
+	}
 
 	message := &assistantMessage{
 		Role:      "assistant",
@@ -290,25 +307,76 @@ func (h *Handlers) streamed(
 	startedAt := time.Now()
 	requestID := id.New()
 
-	sse, err := httpx.NewSSE(w)
-	if err != nil {
-		return internalError(err)
+	// Defer opening SSE until the first upstream event arrives so pre-stream
+	// provider errors (429/500/502/503) return a real HTTP error status JSON
+	// instead of HTTP 200 OK.
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
+	var (
+		sse           *httpx.SSE
+		stopHeartbeat = func() error { return nil }
+		roleSent      = false
+		usage         adapter.Usage
+		// Whether any answer text has gone out. The opening role chunk does not
+		// count: it is the reason this is not simply "have we written anything".
+		streamedText    = false
+		streamedRefusal = false
+		// Whether any thinking has gone out, for the same reason as the text above.
+		streamedReasoning = false
+		// How many calls have gone out, which is also the index the next one
+		// takes: a client assembles a streamed call by its position.
+		streamedCalls = 0
+	)
+	defer func() { _ = stopHeartbeat() }()
+
+	openStream := func() error {
+		if sse != nil {
+			return nil
+		}
+		opened, err := httpx.NewSSE(w)
+		if err != nil {
+			return err
+		}
+		sse = opened
+		hbCtx, stopHB := sse.KeepAlive(streamCtx)
+		hbDone := make(chan struct{})
+		go func() {
+			select {
+			case <-hbCtx.Done():
+				cancelStream()
+			case <-hbDone:
+			}
+		}()
+		stopped := false
+		stopHeartbeat = func() error {
+			if stopped {
+				return nil
+			}
+			stopped = true
+			close(hbDone)
+			return stopHB()
+		}
+		return nil
 	}
 
-	streamCtx, stopHeartbeat := sse.KeepAlive(r.Context())
-	defer stopHeartbeat()
-	usage := adapter.Usage{}
-	// Whether any answer text has gone out. The opening role chunk does not
-	// count: it is the reason this is not simply "have we written anything".
-	streamedText := false
-	streamedRefusal := false
-	// Whether any thinking has gone out, for the same reason as the text above.
-	streamedReasoning := false
-	// How many calls have gone out, which is also the index the next one
-	// takes: a client assembles a streamed call by its position.
-	streamedCalls := 0
-
 	emit := func(delta responseMessage, finish *string) error {
+		if err := openStream(); err != nil {
+			return err
+		}
+		if !roleSent {
+			roleSent = true
+			// The opening chunk carries the role and nothing else, which is what
+			// clients expect to see before any content arrives.
+			if err := sse.Event("", completionChunk{
+				ID:      completionID(requestID),
+				Object:  "chat.completion.chunk",
+				Created: startedAt.Unix(),
+				Model:   label,
+				Choices: []choice{{Index: 0, Delta: &responseMessage{Role: "assistant"}}},
+			}); err != nil {
+				return err
+			}
+		}
 		return sse.Event("", completionChunk{
 			ID:      completionID(requestID),
 			Object:  "chat.completion.chunk",
@@ -316,12 +384,6 @@ func (h *Handlers) streamed(
 			Model:   label,
 			Choices: []choice{{Index: 0, Delta: &delta, FinishReason: finish}},
 		})
-	}
-
-	// The opening chunk carries the role and nothing else, which is what
-	// clients expect to see before any content arrives.
-	if err := emit(responseMessage{Role: "assistant"}, nil); err != nil {
-		return nil
 	}
 
 	// Each call goes out in one chunk rather than as argument fragments. The
@@ -365,6 +427,30 @@ func (h *Handlers) streamed(
 	}
 	chatErr = representableStop(result, chatErr)
 	usage = usage.Merge(result.Usage)
+
+	defer func() {
+		failure := chatErr
+		if sse != nil {
+			if writeErr := sse.Err(); writeErr != nil {
+				clientGone = true
+				if failure == nil {
+					failure = writeErr
+				}
+			}
+		}
+		h.settleStream(r, who, resolved, requestID, usage, startedAt, failure, clientGone)
+	}()
+	gone := abandoned(clientGone, r, chatErr)
+
+	// Return a proper HTTP status error when the upstream failed before any
+	// streamed event was written to the client.
+	if chatErr != nil && !deliveredRefusal(result, chatErr) && sse == nil {
+		if gone {
+			return nil
+		}
+		return translateUpstream(chatErr)
+	}
+
 	if result.Refusal != "" && !streamedRefusal {
 		_ = emit(responseMessage{Refusal: result.Refusal}, nil)
 	}
@@ -384,18 +470,6 @@ func (h *Handlers) streamed(
 		_ = emitCalls(result.ToolCalls)
 	}
 
-	defer func() {
-		failure := chatErr
-		if writeErr := sse.Err(); writeErr != nil {
-			clientGone = true
-			if failure == nil {
-				failure = writeErr
-			}
-		}
-		h.settleStream(r, who, resolved, requestID, usage, startedAt, failure, clientGone)
-	}()
-	gone := abandoned(clientGone, r, chatErr)
-
 	if chatErr != nil && !deliveredRefusal(result, chatErr) {
 		if gone {
 			// The client hung up. Writing to a closed connection is not a
@@ -413,6 +487,32 @@ func (h *Handlers) streamed(
 		return nil
 	}
 
+	if err := openStream(); err != nil {
+		return internalError(err)
+	}
+	if modErr := h.checkAfterTurn(context.WithoutCancel(r.Context()), who, resolved, requestID, extractPromptText(request), combineReplyText(result.Reasoning, answerOf(result))); modErr != nil {
+		var rendered apiError
+		if !asAPIError(modErr, &rendered) {
+			rendered = internalError(modErr)
+		}
+		_ = sse.Event("", errorEnvelope{Error: errorBody{
+			Message: rendered.message,
+			Type:    rendered.kind,
+			Code:    rendered.code,
+		}})
+		_ = sse.Literal("[DONE]")
+		return nil
+	}
+	if !roleSent {
+		roleSent = true
+		_ = sse.Event("", completionChunk{
+			ID:      completionID(requestID),
+			Object:  "chat.completion.chunk",
+			Created: startedAt.Unix(),
+			Model:   label,
+			Choices: []choice{{Index: 0, Delta: &responseMessage{Role: "assistant"}}},
+		})
+	}
 	final := completionChunk{
 		ID:      completionID(requestID),
 		Object:  "chat.completion.chunk",
@@ -1089,6 +1189,15 @@ func (h *Handlers) record(
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), chat.SaveBudget)
 	defer cancel()
 
+	cost := resolved.Model.CalculateCost(usage, 1)
+	credits := cost.Credits
+	costMicros := cost.CostMicros
+	// Do not charge request_weight when the upstream failed without consuming
+	// or producing any tokens.
+	if status == chat.StatusError && usage.Total() == 0 {
+		credits = 0
+		costMicros = 0
+	}
 	h.OnTurn(recordCtx, chat.TurnRecord{
 		User:         who.account,
 		Model:        resolved.Model,
@@ -1096,7 +1205,8 @@ func (h *Handlers) record(
 		ProviderName: resolved.Provider.Name,
 		RequestID:    requestID,
 		Usage:        usage,
-		Credits:      resolved.Model.Credits(usage),
+		Credits:      credits,
+		CostMicros:   costMicros,
 		Status:       status,
 		ErrorCode:    code,
 		StartedAt:    startedAt,

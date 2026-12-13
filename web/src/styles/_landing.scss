@@ -159,3 +159,23 @@
   gap: 8px;
   flex-shrink: 0;
 }
+
+.oa-landing-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  color: var(--ai-text-secondary);
+  font-size: 11.5px;
+}
+
+.oa-landing-foot a {
+  color: var(--ai-text-secondary);
+  text-decoration: none;
+}
+
+.oa-landing-foot a:hover {
+  color: var(--ai-text);
+}

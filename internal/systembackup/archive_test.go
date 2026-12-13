@@ -744,3 +744,85 @@ func TestRestoredCredentialRowsRequireTheOriginalKey(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreRejectsMissingOrTamperedIntegritySignature(t *testing.T) {
+	ctx := context.Background()
+	source := openBackupTestDB(t, t.TempDir())
+	insertSampleData(t, source, "integrity")
+	original := makeArchive(t, source)
+
+	rewriteArchive := func(name string, transform func(entryName string, payload []byte) (keep bool, updated []byte)) string {
+		t.Helper()
+		f, err := os.Open(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		zr, err := zip.NewReader(f, info.Size())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(t.TempDir(), name)
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(out)
+		for _, entry := range zr.File {
+			rc, err := entry.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			keep, next := transform(entry.Name, payload)
+			if !keep {
+				continue
+			}
+			h := &zip.FileHeader{Name: entry.Name, Method: zip.Deflate}
+			h.SetMode(0600)
+			w, err := zw.CreateHeader(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write(next); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := out.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return dst
+	}
+
+	// Stripping integrity.sig must be rejected whenever a masterKey is supplied.
+	stripped := rewriteArchive("stripped.arcbackup", func(entryName string, payload []byte) (bool, []byte) {
+		return entryName != "integrity.sig", payload
+	})
+	dest1 := openBackupTestDB(t, t.TempDir())
+	if err := RestoreArchive(ctx, dest1, stripped, testMasterKey); err == nil {
+		t.Fatal("RestoreArchive accepted archive missing integrity.sig with masterKey")
+	}
+
+	// Tampering with a table row while leaving valid JSONL must fail HMAC verification.
+	tampered := rewriteArchive("tampered.arcbackup", func(entryName string, payload []byte) (bool, []byte) {
+		if entryName == "data/settings.jsonl" {
+			return true, bytes.Replace(payload, []byte("Instance integrity"), []byte("Instance tampered!"), 1)
+		}
+		return true, payload
+	})
+	dest2 := openBackupTestDB(t, t.TempDir())
+	if err := RestoreArchive(ctx, dest2, tampered, testMasterKey); err == nil {
+		t.Fatal("RestoreArchive accepted tampered table data")
+	}
+}

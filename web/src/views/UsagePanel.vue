@@ -12,7 +12,7 @@ import { useDocumentVisibility, useIntervalFn } from '@vueuse/core';
 import { api } from '@/api/client';
 import { apiErrorText } from '@/lib/api-error';
 import { challengeText } from '@/lib/refusal';
-import { fetchUsage, type UsageSummary } from '@/api/usage';
+import { fetchUsage, fetchWalletLedger, type UsageSummary, type WalletLedgerEntry } from '@/api/usage';
 import OaBonusBars from '@/components/OaBonusBars.vue';
 import OaCheckin from '@/components/OaCheckin.vue';
 import OaCollapsible from '@/components/OaCollapsible.vue';
@@ -41,8 +41,11 @@ interface Totals {
   input_tokens: number;
   output_tokens: number;
   reasoning_tokens: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
   total_tokens: number;
   credits: number;
+  cost_micros?: number;
   errors: number;
 }
 
@@ -62,8 +65,12 @@ interface Turn {
   input_tokens: number;
   output_tokens: number;
   reasoning_tokens: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
   total_tokens: number;
   credits: number;
+  cost_micros?: number;
+  billing_source?: string;
   /** The provider reported no usage; the tokens were estimated from the text. */
   estimated?: boolean;
   status: 'ok' | 'error' | 'aborted' | 'rejected';
@@ -87,6 +94,21 @@ const TURN_STATE_KEYS: Record<Exclude<Turn['status'], 'ok'>, StringKey> = {
   rejected: 'turn_rejected',
 };
 
+const BILLING_SOURCE_KEYS: Record<string, StringKey> = {
+  quota: 'billingSourceQuota',
+  wallet: 'billingSourceWallet',
+  bonus: 'billingSourceBonus',
+};
+
+const WALLET_KIND_KEYS: Record<string, StringKey> = {
+  topup: 'walletKindTopup',
+  usage: 'walletKindUsage',
+  refund: 'walletKindRefund',
+  adjust: 'walletKindAdjust',
+  commission: 'walletKindCommission',
+  coupon: 'walletKindCoupon',
+};
+
 const REFRESH_MS = 15000;
 
 const summary = ref<UsageSummary | null>(null);
@@ -95,6 +117,10 @@ const totals = ref<Totals | null>(null);
 const turns = ref<Turn[]>([]);
 const historyError = ref('');
 const historyPage = ref<PageState>({ page: 1, pageSize: rememberedPageSize() });
+const walletEntries = ref<WalletLedgerEntry[]>([]);
+const walletTotal = ref(0);
+const walletError = ref('');
+const walletPage = ref<PageState>({ page: 1, pageSize: rememberedPageSize() });
 
 const cards = ref<Card[]>([]);
 const cardsError = ref('');
@@ -118,6 +144,18 @@ function afterCheckin(): void {
 
 const enforced = computed(() => summary.value?.windows.filter((window) => window.enforced) ?? []);
 const unlimited = computed(() => !!summary.value && (summary.value.unlimited || !enforced.value.length));
+const showWallet = computed(() => {
+  const wallet = summary.value?.wallet;
+  if (!wallet) return false;
+  const mode = summary.value?.billing_mode;
+  return wallet.balance_micros !== 0
+    || wallet.reserved_micros !== 0
+    || (wallet.total_recharged ?? 0) > 0
+    || (wallet.total_spent ?? 0) > 0
+    || mode === 'wallet_only'
+    || mode === 'quota_then_wallet'
+    || mode === 'wallet_then_quota';
+});
 const groupName = computed(() => currentUser.value?.group_name.trim() ?? '');
 const groupDescription = computed(() => currentUser.value?.group_description?.trim() ?? '');
 const groupShowExpiry = computed(() => currentUser.value?.group_show_expiry !== false);
@@ -137,6 +175,10 @@ const autoUseResetCard = computed({
 const statCards = computed<Stat[]>(() => {
   const value = totals.value;
   if (!value) return [];
+  const tokenNote = t('tokensInOut', {
+    input: compactNumber(value.input_tokens),
+    output: compactNumber(value.output_tokens),
+  });
   return [
     {
       label: t('statRequests'),
@@ -146,27 +188,81 @@ const statCards = computed<Stat[]>(() => {
     {
       label: t('statTokens'),
       value: compactNumber(value.total_tokens),
-      note: t('tokensInOut', {
-        input: compactNumber(value.input_tokens),
-        output: compactNumber(value.output_tokens),
-      }),
+      note: value.cache_read_tokens
+        ? `${tokenNote} · ${t('cacheHitNote', { count: compactNumber(value.cache_read_tokens) })}`
+        : tokenNote,
     },
-    { label: t('statCredits'), value: compactNumber(value.credits) },
+    {
+      label: t('statCredits'),
+      value: (() => {
+        const cost = value.cost_micros && value.cost_micros > 0 ? value.cost_micros / 1_000_000 : value.credits;
+        return cost > 0 && cost < 0.01 ? formatMicro(cost) : compactNumber(cost);
+      })(),
+    },
   ];
 });
+
+function formatMicro(amount: number): string {
+  const abs = Math.abs(amount);
+  if (abs > 0 && abs < 0.0001) return amount.toFixed(6);
+  if (abs > 0 && abs < 0.01) return amount.toFixed(4);
+  return (Math.round(amount * 100) / 100).toFixed(2);
+}
+
+function turnCostText(row: Turn): string {
+  const amount = row.cost_micros && row.cost_micros > 0 ? row.cost_micros / 1_000_000 : row.credits;
+  return formatMicro(amount);
+}
+
+function turnCacheText(row: Turn): string {
+  const hit = row.cache_read_tokens ?? 0;
+  const write = row.cache_creation_tokens ?? 0;
+  if (hit > 0 && write > 0) return `${compactNumber(hit)} / +${compactNumber(write)}`;
+  if (hit > 0) return compactNumber(hit);
+  if (write > 0) return `+${compactNumber(write)}`;
+  return '—';
+}
+
+function billingSourceText(source: string | undefined): string {
+  if (!source) return '';
+  const key = BILLING_SOURCE_KEYS[source];
+  return key ? t(key) : source;
+}
+
+function walletKindText(entry: WalletLedgerEntry): string {
+  const key = WALLET_KIND_KEYS[entry.kind];
+  const base = key ? t(key) : entry.kind;
+  return entry.note ? `${base} · ${entry.note}` : base;
+}
+
+function formatWalletValue(amount: number): string {
+  const abs = Math.abs(amount);
+  return abs > 0 && abs < 0.0001 ? amount.toFixed(6) : amount.toFixed(4);
+}
+
+function formatWalletDelta(delta: number): string {
+  const sign = delta > 0 ? '+' : '';
+  return `${sign}${formatWalletValue(delta)}`;
+}
 
 const columns = computed<Array<Column<Turn>>>(() => [
   { key: 'model', header: t('colModel'), text: (row) => row.model_name },
   { key: 'when', header: t('colWhen'), text: (row) => relativeTime(row.started_at), secondary: true, width: '110px' },
   { key: 'tokens', header: t('statTokens'), text: (row) => tokenFigure(row.total_tokens, row.estimated), numeric: true, width: '80px' },
+  { key: 'cache', header: t('colCache'), text: turnCacheText, numeric: true, secondary: true, width: '80px' },
   {
     key: 'credits',
     header: t('statCredits'),
-    // Two decimals, not the compact form: these are small numbers and "0.1k"
-    // for a tenth of a credit would be a worse answer than none.
-    text: (row) => (Math.round(row.credits * 100) / 100).toFixed(2),
+    text: turnCostText,
     numeric: true,
     width: '80px',
+  },
+  {
+    key: 'source',
+    header: t('colBillingSource'),
+    text: (row) => billingSourceText(row.billing_source),
+    secondary: true,
+    width: '72px',
   },
   {
     key: 'state',
@@ -174,6 +270,13 @@ const columns = computed<Array<Column<Turn>>>(() => [
     text: (row) => (row.status === 'ok' ? '' : t(TURN_STATE_KEYS[row.status])),
     width: '80px',
   },
+]);
+
+const walletColumns = computed<Array<Column<WalletLedgerEntry>>>(() => [
+  { key: 'kind', header: t('colKind'), text: walletKindText },
+  { key: 'amount', header: t('colAmount'), text: (row) => formatWalletDelta(row.delta), numeric: true, width: '92px' },
+  { key: 'balance', header: t('colBalance'), text: (row) => formatWalletValue(row.balance), numeric: true, width: '88px' },
+  { key: 'when', header: t('colWhen'), text: (row) => relativeTime(row.created_at), secondary: true, width: '100px' },
 ]);
 
 function expiry(at: number): string {
@@ -245,6 +348,28 @@ const cardsLeft = computed(() => cards.value.length);
 let allowanceTicket = 0;
 let historyTicket = 0;
 let cardsTicket = 0;
+let walletTicket = 0;
+
+async function loadWalletLedger(quiet = false): Promise<void> {
+  const mine = ++walletTicket;
+  try {
+    const { page, pageSize } = walletPage.value;
+    let payload = await fetchWalletLedger(pageSize, (page - 1) * pageSize);
+    if (mine !== walletTicket) return;
+    const maxPage = Math.max(1, Math.ceil(payload.total / pageSize));
+    if (page > maxPage) {
+      walletPage.value = { page: maxPage, pageSize };
+      payload = await fetchWalletLedger(pageSize, (maxPage - 1) * pageSize);
+      if (mine !== walletTicket) return;
+    }
+    walletEntries.value = payload.entries;
+    walletTotal.value = payload.total;
+    walletError.value = '';
+  } catch (error) {
+    if (mine !== walletTicket || quiet) return;
+    walletError.value = apiErrorText(error, 'usageUnavailable');
+  }
+}
 
 async function loadAllowance(quiet = false): Promise<void> {
   const mine = ++allowanceTicket;
@@ -253,6 +378,7 @@ async function loadAllowance(quiet = false): Promise<void> {
     if (mine !== allowanceTicket) return;
     summary.value = next;
     allowanceError.value = '';
+    if (showWallet.value) await loadWalletLedger(quiet);
   } catch {
     if (mine !== allowanceTicket || quiet) return;
     allowanceError.value = t('usageUnavailable');
@@ -454,7 +580,13 @@ watch(visibility, (now, was) => {
       </template>
       <div class="oa-usage-list">
         <p v-if="allowanceError" class="oa-field-hint">{{ allowanceError }}</p>
-        <span v-else-if="unlimited" class="oa-usage-reset">{{ t('quotaUnlimited') }}</span>
+        <p v-else-if="showWallet && summary?.wallet" class="oa-usage-reset">
+          {{ t('walletBalance') }}: {{ summary.wallet.available.toFixed(4) }}
+          <template v-if="summary.wallet.reserved_micros > 0">
+            · {{ t('walletReserved') }}: {{ (summary.wallet.reserved_micros / 1_000_000).toFixed(4) }}
+          </template>
+        </p>
+        <span v-if="!allowanceError && unlimited" class="oa-usage-reset">{{ t('quotaUnlimited') }}</span>
         <!-- The large form here, the compact one in the composer: this screen is
              where somebody has come to look at exactly this, and a 4px hairline
              is what you draw when the reader is halfway through a sentence. -->
@@ -537,6 +669,18 @@ watch(visibility, (now, was) => {
         v-model="autoUseResetCard"
         :label="t('autoUseResetCard')"
         :hint="t('autoUseResetCardHint')"
+      />
+    </OaCollapsible>
+
+    <OaCollapsible v-if="showWallet" id="usage-wallet" :title="t('secWalletLedger')">
+      <p v-if="walletError" class="oa-field-hint">{{ walletError }}</p>
+      <OaTable
+        v-else
+        :columns="walletColumns"
+        :rows="walletEntries"
+        :pagination="{ ...walletPage, total: walletTotal }"
+        @page="(next) => { walletPage = next; loadWalletLedger(); }"
+        :empty="t('walletLedgerEmpty')"
       />
     </OaCollapsible>
 

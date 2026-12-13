@@ -523,11 +523,13 @@ async function load(): Promise<void> {
   // Liveness is read beside the catalogue rather than as part of it: it is a
   // different question with a different shape, and a failure to answer it must
   // not take the models screen down with it.
-  try {
-    const health_ = await adminApi.health();
-    health.value = new Map(health_.models.map((entry) => [entry.model_id, entry]));
-  } catch {
-    // The column simply says nothing. An operator came here to edit models.
+  if (canAdmin('availability')) {
+    try {
+      const health_ = await adminApi.health();
+      health.value = new Map(health_.models.map((entry) => [entry.model_id, entry]));
+    } catch {
+      // The column simply says nothing. An operator came here to edit models.
+    }
   }
   if (first) checkDrawerTarget();
 }

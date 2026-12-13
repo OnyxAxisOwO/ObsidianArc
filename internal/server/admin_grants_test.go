@@ -450,10 +450,11 @@ func TestDashboardGrantSeesNoAccountAddresses(t *testing.T) {
 	}
 }
 
-// A super administrator's cards can be moved or withdrawn only by a super
-// administrator. A users-grant delegate still moves and withdraws a member's
-// cards, which is what the grant is for, and still grants a super administrator
-// more, which only adds to what they hold.
+// A super administrator's cards — and a delegated administrator's own cards —
+// can be granted, moved, or withdrawn only by someone with authority over that
+// administrator. A users-grant delegate still manages a member's cards, which
+// is what the grant is for, and cannot grant cards to a super administrator or
+// to themselves.
 func TestOnlyASuperAdministratorMovesOrWithdrawsTheirOwnCards(t *testing.T) {
 	in := newInstance(t)
 	founder := in.register("founder", "a-good-password")
@@ -469,14 +470,22 @@ func TestOnlyASuperAdministratorMovesOrWithdrawsTheirOwnCards(t *testing.T) {
 		}
 	}
 	if response := in.do(http.MethodPost, "/api/admin/users/"+founder.userID+"/cards",
-		map[string]any{"cards": 1, "expires_at": expires}, operator); response.Code != http.StatusCreated {
+		map[string]any{"cards": 1, "expires_at": expires}, operator); response.Code != http.StatusForbidden || errCode(t, response) != "admin_permission_denied" {
 		t.Fatalf("a users-grant delegate granting a super administrator cards: %d %s", response.Code, response.Body.String())
+	}
+	if response := in.do(http.MethodPost, "/api/admin/users/"+operator.userID+"/cards",
+		map[string]any{"cards": 1, "expires_at": expires}, operator); response.Code != http.StatusForbidden || errCode(t, response) != "admin_permission_denied" {
+		t.Fatalf("a users-grant delegate granting themselves cards: %d %s", response.Code, response.Body.String())
+	}
+	if response := in.do(http.MethodPost, "/api/admin/users/"+member.userID+"/cards",
+		map[string]any{"cards": 1, "expires_at": expires}, operator); response.Code != http.StatusCreated {
+		t.Fatalf("a users-grant delegate granting a member cards: %d %s", response.Code, response.Body.String())
 	}
 
 	later := time.Now().Add(60 * 24 * time.Hour).Truncate(time.Second).UnixMilli()
 	before := readerCards(t, in, founder)
-	if len(before) != 3 {
-		t.Fatalf("the super administrator holds %d cards, want 3", len(before))
+	if len(before) != 2 {
+		t.Fatalf("the super administrator holds %d cards, want 2", len(before))
 	}
 	moved := in.do(http.MethodPatch, "/api/admin/users/"+founder.userID+"/cards", map[string]any{"expires_at": later}, operator)
 	if moved.Code != http.StatusForbidden || errCode(t, moved) != "admin_permission_denied" {

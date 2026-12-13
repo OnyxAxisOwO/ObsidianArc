@@ -269,6 +269,44 @@ export interface CheckinSettings {
   rules: CheckinRuleBody[];
 }
 
+export type PricingMode = 'legacy' | 'per_million';
+export type TierMode = 'flat' | 'progressive';
+export type BillingMode = 'quota_only' | 'wallet_only' | 'quota_then_wallet' | 'wallet_then_quota';
+
+export interface PricingTier {
+  up_to_tokens: number;
+  input_price_per_m: number;
+  output_price_per_m: number;
+  thinking_price_per_m: number;
+  cache_read_price_per_m: number;
+  cache_write_price_per_m: number;
+  cache_write_1h_price_per_m: number;
+  multiplier?: number;
+}
+
+export interface WalletSnapshot {
+  user_id: string;
+  balance_micros: number;
+  reserved_micros: number;
+  available_micros: number;
+  total_recharged: number;
+  total_spent: number;
+  balance: number;
+  available: number;
+  updated_at: number;
+}
+
+export interface WalletLedgerEntry {
+  id: string;
+  delta_micros: number;
+  delta: number;
+  balance_after: number;
+  balance: number;
+  kind: string;
+  note?: string;
+  created_at: number;
+}
+
 export interface AdminModel {
   id: string;
   provider_id: string;
@@ -312,6 +350,19 @@ export interface AdminModel {
   input_token_weight: number;
   output_token_weight: number;
   reasoning_token_weight: number;
+
+  pricing_mode?: PricingMode;
+  input_price_per_m?: number;
+  output_price_per_m?: number;
+  thinking_price_per_m?: number;
+  cache_read_price_per_m?: number;
+  cache_write_price_per_m?: number;
+  cache_write_1h_price_per_m?: number;
+  request_price?: number;
+  price_multiplier?: number;
+  pricing_tier_mode?: TierMode;
+  pricing_tiers?: PricingTier[];
+  enable_prompt_cache?: boolean;
 }
 
 export interface Group {
@@ -325,6 +376,8 @@ export interface Group {
   allow_delete_conversations: boolean;
   allow_terminal: boolean;
   show_expiry: boolean;
+  billing_mode?: BillingMode;
+  billing_multiplier?: number;
   sort_order: number;
   members: number;
   model_ids: string[];
@@ -899,6 +952,8 @@ export interface AdminGroupInput {
   allow_delete_conversations: boolean;
   allow_terminal: boolean;
   show_expiry: boolean;
+  billing_mode?: BillingMode;
+  billing_multiplier?: number;
   sort_order: number;
   model_ids: string[];
   model_grants: GroupModelGrant[];
@@ -955,6 +1010,18 @@ export interface AdminModelInput {
   input_token_weight?: number;
   output_token_weight?: number;
   reasoning_token_weight?: number;
+  pricing_mode?: PricingMode;
+  input_price_per_m?: number;
+  output_price_per_m?: number;
+  thinking_price_per_m?: number;
+  cache_read_price_per_m?: number;
+  cache_write_price_per_m?: number;
+  cache_write_1h_price_per_m?: number;
+  request_price?: number;
+  price_multiplier?: number;
+  pricing_tier_mode?: TierMode;
+  pricing_tiers?: PricingTier[];
+  enable_prompt_cache?: boolean;
   group_grants?: ModelGroupGrant[];
 }
 
@@ -1165,8 +1232,8 @@ export const adminApi = {
     if (code) body.two_factor_code = code;
     return api.post<PluginChange & { did: 'install' | 'update' | 'adopt' }>('/api/admin/plugins/install-package', body);
   },
-  enablePlugin: (name: string) =>
-    api.post<PluginChange>(`/api/admin/plugins/${encodeURIComponent(name)}/enable`, {}),
+  enablePlugin: (name: string, code?: string) =>
+    api.post<PluginChange>(`/api/admin/plugins/${encodeURIComponent(name)}/enable`, code ? { two_factor_code: code } : {}),
   disablePlugin: (name: string, code: string) =>
     api.post<PluginChange>(`/api/admin/plugins/${encodeURIComponent(name)}/disable`, { two_factor_code: code }),
   uninstallPlugin: (name: string, purge: boolean, code: string) =>
@@ -1261,6 +1328,10 @@ export const adminApi = {
   // The cards alone, for the panel to re-read after a card changes: the
   // account detail would read usage and limits that change never touched.
   userCards: (id: string) => api.get<{ cards: CardHolding }>(`/api/admin/users/${encodeURIComponent(id)}/cards`),
+  userWallet: (id: string, limit = 20) =>
+    api.get<{ wallet: WalletSnapshot; entries: WalletLedgerEntry[]; total: number }>(`/api/admin/users/${encodeURIComponent(id)}/wallet?limit=${limit}`),
+  adjustUserWallet: (id: string, body: { delta: number; note?: string; allow_negative?: boolean }) =>
+    api.post<{ wallet: WalletSnapshot }>(`/api/admin/users/${encodeURIComponent(id)}/wallet/adjust`, body),
 
   userSessions: (id: string) => api.get<{ sessions: AdminSession[] }>(`/api/admin/users/${encodeURIComponent(id)}/sessions`),
   revokeUserSession: (id: string, sessionID: string) =>

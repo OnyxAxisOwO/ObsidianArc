@@ -23,7 +23,7 @@ import OaThemeToggle from '@/components/OaThemeToggle.vue';
 import OaTurnstile from '@/components/OaTurnstile.vue';
 import OaAccountFields from '@/components/OaAccountFields.vue';
 import { fieldProblem, fieldValues, signupFields } from '@/lib/account-fields';
-import { guards, pluginOAuthError } from '@/plugins/registry';
+import { guards, pluginDisclosures, pluginOAuthError } from '@/plugins/registry';
 import type { GuardAction } from '@/plugins/types';
 import { t, type StringKey } from '@/composables/useI18n';
 import { ApiError } from '@/api/client';
@@ -41,6 +41,7 @@ const props = defineProps<{ mode: 'login' | 'register' }>();
 const router = useRouter();
 const route = useRoute();
 const site = computed(() => siteInfo.value);
+const disclosures = computed(() => pluginDisclosures());
 const { loginBg, loginBgUrl, loginBgFrame } = useLoginBackground();
 
 // An instance with no accounts is being set up: the person in front of it is
@@ -837,6 +838,18 @@ async function onSubmit(): Promise<void> {
           </p>
 
           <p v-if="site.description" class="oa-auth-note">{{ site.description }}</p>
+          <p v-if="disclosures.length" class="oa-auth-note">
+            <template v-for="(item, idx) in disclosures" :key="`${idx}:${item.text}`">
+              <span v-if="idx > 0"> · </span>
+              <a
+                v-if="item.href"
+                :href="item.href"
+                :target="/^https?:/i.test(item.href) ? '_blank' : undefined"
+                :rel="/^https?:/i.test(item.href) ? 'noopener noreferrer' : undefined"
+              >{{ item.text }}</a>
+              <span v-else>{{ item.text }}</span>
+            </template>
+          </p>
         </template>
       </div>
     </form>

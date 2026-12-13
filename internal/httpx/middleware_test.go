@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -194,7 +195,7 @@ func TestPluginOriginsCannotInjectADirective(t *testing.T) {
 func TestAnAllowedOriginPassesEvenWhenTheBrowserCallsItCrossSite(t *testing.T) {
 	const allowed = "https://other.example"
 	reached := false
-	handler := SameOrigin([]string{allowed})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := SameOrigin([]string{allowed}, ProxyTrust{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		reached = true
 	}))
 
@@ -222,5 +223,60 @@ func TestAnAllowedOriginPassesEvenWhenTheBrowserCallsItCrossSite(t *testing.T) {
 	}
 	if got := post("", "cross-site"); got != http.StatusForbidden {
 		t.Fatalf("cross-site request with no Origin: status %d, want 403", got)
+	}
+}
+
+func TestSameOriginEnforcesHTTPSBehindTrustedProxy(t *testing.T) {
+	trust, err := NewProxyTrust(true, []string{"127.0.0.1/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := SameOrigin(nil, trust)(okHandler)
+
+	send := func(remoteAddr, proto, origin string, directTLS bool) int {
+		req := httptest.NewRequest(http.MethodPost, "http://app.example/api/x", nil)
+		req.RemoteAddr = remoteAddr
+		if proto != "" {
+			req.Header.Set("X-Forwarded-Proto", proto)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if directTLS {
+			req.TLS = &tls.ConnectionState{}
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// Behind a trusted TLS-terminating proxy: http:// Origin must be refused, https:// accepted.
+	if got := send("127.0.0.1:45000", "https", "http://app.example", false); got != http.StatusForbidden {
+		t.Fatalf("http Origin behind trusted HTTPS proxy: status %d, want 403", got)
+	}
+	if got := send("127.0.0.1:45000", "https", "https://app.example", false); got != http.StatusOK {
+		t.Fatalf("https Origin behind trusted HTTPS proxy: status %d, want 200", got)
+	}
+	// Plain HTTP behind trusted proxy still permits http:// Origin.
+	if got := send("127.0.0.1:45000", "http", "http://app.example", false); got != http.StatusOK {
+		t.Fatalf("http Origin behind trusted HTTP proxy: status %d, want 200", got)
+	}
+	// Direct TLS rejects http:// Origin even without proxy headers.
+	if got := send("203.0.113.9:45000", "", "http://app.example", true); got != http.StatusForbidden {
+		t.Fatalf("http Origin over direct TLS: status %d, want 403", got)
+	}
+	// Untrusted peer spoofing X-Forwarded-Proto: https does not alter scheme.
+	if got := send("203.0.113.9:45000", "https", "http://app.example", false); got != http.StatusOK {
+		t.Fatalf("untrusted peer with spoofed X-Forwarded-Proto: status %d, want 200", got)
+	}
+	// Multi-hop proxy chain trusts the rightmost entry written by our edge proxy.
+	if got := send("127.0.0.1:45000", "http, https", "http://app.example", false); got != http.StatusForbidden {
+		t.Fatalf("http Origin with X-Forwarded-Proto 'http, https': status %d, want 403", got)
+	}
+	if got := send("127.0.0.1:45000", "https, http", "http://app.example", false); got != http.StatusOK {
+		t.Fatalf("http Origin with X-Forwarded-Proto 'https, http': status %d, want 200", got)
 	}
 }

@@ -22,7 +22,7 @@ import OaTextField from '@/components/OaTextField.vue';
 import OaTierList from '@/components/OaTierList.vue';
 import type { ListItem } from '@/components/list-items';
 import { t } from '@/composables/useI18n';
-import { IconCheck, IconCopy } from '@/icons';
+import { IconCheck, IconCopy, IconPlus, IconTrash } from '@/icons';
 import { maskProvider } from '@/admin/safeMode';
 import AdminControlCard from './AdminControlCard.vue';
 import AdminDetectModels, { type DetectedModel } from './AdminDetectModels.vue';
@@ -57,6 +57,33 @@ const emit = defineEmits<{
 
 const form = defineModel<ModelForm>('form', { required: true });
 const detected = defineModel<DetectedModel[]>('detected', { required: true });
+
+function addPricingTier(): void {
+  form.value.pricingTiers = [
+    ...form.value.pricingTiers,
+    {
+      up_to_tokens: form.value.pricingTiers.length === 0 ? 200000 : 0,
+      input_price_per_m: form.value.inputPricePerM ?? 0,
+      output_price_per_m: form.value.outputPricePerM ?? 0,
+      thinking_price_per_m: -1,
+      cache_read_price_per_m: -1,
+      cache_write_price_per_m: -1,
+      cache_write_1h_price_per_m: -1,
+      multiplier: 1,
+    },
+  ];
+}
+
+function removePricingTier(index: number): void {
+  form.value.pricingTiers = form.value.pricingTiers.filter((_, i) => i !== index);
+}
+
+// Optional per-million rates keep -1 ("inherit") in form state while showing
+// blank with a "-1" placeholder so clearing a field does not snap "-1" back
+// into the controlled input before the operator types a new number.
+function optionalRate(value: number | null | undefined): number | null {
+  return value != null && value >= 0 ? value : null;
+}
 
 const router = useRouter();
 const view = useAdminView();
@@ -291,6 +318,11 @@ defineExpose({
         :label="t('capEmulateTools')"
         :hint="t('capEmulateToolsHint')"
       />
+      <OaSwitchField
+        v-model="form.enablePromptCache"
+        :label="t('enablePromptCache')"
+        :hint="t('enablePromptCacheHint')"
+      />
       <OaNumberField v-model="form.contextWindow" :label="t('contextWindow')" placeholder="200000" :min="0" />
       <OaNumberField v-model="form.maxOutput" :label="t('maxOutputTokens')" placeholder="8192" :min="0" />
     </AdminControlCard>
@@ -338,16 +370,150 @@ defineExpose({
     </AdminControlCard>
 
     <AdminControlCard id="secWeights" :title="t('secWeights')" :hint="t('weightsHint')">
-      <OaNumberField
-        v-model="form.requestWeight"
-        :label="t('perRequest')"
-        :step="0.1"
-        :min="0"
-        :hint="t('perRequestHint')"
+      <OaSelectField
+        v-model="form.pricingMode"
+        :label="t('pricingMode')"
+        :options="[
+          { value: 'legacy', label: t('pricingModeLegacy') },
+          { value: 'per_million', label: t('pricingModePerMillion') },
+        ]"
       />
-      <OaNumberField v-model="form.inputWeight" :label="t('per1kInput')" :step="0.1" :min="0" />
-      <OaNumberField v-model="form.outputWeight" :label="t('per1kOutput')" :step="0.1" :min="0" />
-      <OaNumberField v-model="form.reasoningWeight" :label="t('per1kReasoning')" :step="0.1" :min="0" />
+      <template v-if="form.pricingMode === 'legacy'">
+        <OaNumberField
+          v-model="form.requestWeight"
+          :label="t('perRequest')"
+          :step="0.1"
+          :min="0"
+          :hint="t('perRequestHint')"
+        />
+        <OaNumberField v-model="form.inputWeight" :label="t('per1kInput')" :step="0.1" :min="0" />
+        <OaNumberField v-model="form.outputWeight" :label="t('per1kOutput')" :step="0.1" :min="0" />
+        <OaNumberField v-model="form.reasoningWeight" :label="t('per1kReasoning')" :step="0.1" :min="0" />
+        <OaNumberField v-model="form.priceMultiplier" :label="t('priceMultiplier')" :step="0.1" :min="0" />
+      </template>
+      <template v-else>
+        <OaNumberField v-model="form.inputPricePerM" :label="t('inputPricePerM')" :step="0.01" :min="0" />
+        <OaNumberField v-model="form.outputPricePerM" :label="t('outputPricePerM')" :step="0.01" :min="0" />
+        <OaNumberField
+          :model-value="optionalRate(form.thinkingPricePerM)"
+          :label="t('thinkingPricePerM')"
+          placeholder="-1"
+          :step="0.01"
+          :min="-1"
+          :hint="t('inheritRateHint')"
+          @update:model-value="(v) => { form.thinkingPricePerM = v ?? -1; }"
+        />
+        <OaNumberField
+          :model-value="optionalRate(form.cacheReadPricePerM)"
+          :label="t('cacheReadPricePerM')"
+          placeholder="-1"
+          :step="0.01"
+          :min="-1"
+          @update:model-value="(v) => { form.cacheReadPricePerM = v ?? -1; }"
+        />
+        <OaNumberField
+          :model-value="optionalRate(form.cacheWritePricePerM)"
+          :label="t('cacheWritePricePerM')"
+          placeholder="-1"
+          :step="0.01"
+          :min="-1"
+          @update:model-value="(v) => { form.cacheWritePricePerM = v ?? -1; }"
+        />
+        <OaNumberField
+          :model-value="optionalRate(form.cacheWrite1hPricePerM)"
+          :label="t('cacheWrite1hPricePerM')"
+          placeholder="-1"
+          :step="0.01"
+          :min="-1"
+          @update:model-value="(v) => { form.cacheWrite1hPricePerM = v ?? -1; }"
+        />
+        <OaNumberField v-model="form.requestPrice" :label="t('requestPrice')" :step="0.001" :min="0" />
+        <OaNumberField v-model="form.priceMultiplier" :label="t('priceMultiplier')" :step="0.05" :min="0" />
+        <OaSelectField
+          v-model="form.pricingTierMode"
+          :label="t('pricingTierMode')"
+          :options="[
+            { value: 'flat', label: t('tierModeFlat') },
+            { value: 'progressive', label: t('tierModeProgressive') },
+          ]"
+        />
+        <OaRow :title="t('pricingTiers')">
+          <button type="button" class="oa-btn small" @click="addPricingTier">
+            <IconPlus :size="13" /><span>{{ t('addPricingTier') }}</span>
+          </button>
+        </OaRow>
+        <div v-for="(tier, idx) in form.pricingTiers" :key="idx" class="oa-field">
+          <OaRow :title="`#${idx + 1}`">
+            <OaIconButton class="oa-icon-btn tiny" :label="t('deleteLabel')" @click="removePricingTier(idx)">
+              <IconTrash :size="13" />
+            </OaIconButton>
+          </OaRow>
+          <OaNumberField
+            :model-value="tier.up_to_tokens > 0 ? tier.up_to_tokens : null"
+            :label="t('tierUpToTokens')"
+            placeholder="0"
+            :min="0"
+            :step="1000"
+            @update:model-value="(v) => { tier.up_to_tokens = v ?? 0; }"
+          />
+          <OaNumberField
+            :model-value="optionalRate(tier.input_price_per_m)"
+            :label="t('inputPricePerM')"
+            placeholder="-1"
+            :min="-1"
+            :step="0.01"
+            @update:model-value="(v) => { tier.input_price_per_m = v ?? -1; }"
+          />
+          <OaNumberField
+            :model-value="optionalRate(tier.output_price_per_m)"
+            :label="t('outputPricePerM')"
+            placeholder="-1"
+            :min="-1"
+            :step="0.01"
+            @update:model-value="(v) => { tier.output_price_per_m = v ?? -1; }"
+          />
+          <OaNumberField
+            :model-value="optionalRate(tier.thinking_price_per_m)"
+            :label="t('thinkingPricePerM')"
+            placeholder="-1"
+            :min="-1"
+            :step="0.01"
+            @update:model-value="(v) => { tier.thinking_price_per_m = v ?? -1; }"
+          />
+          <OaNumberField
+            :model-value="optionalRate(tier.cache_read_price_per_m)"
+            :label="t('cacheReadPricePerM')"
+            placeholder="-1"
+            :min="-1"
+            :step="0.01"
+            @update:model-value="(v) => { tier.cache_read_price_per_m = v ?? -1; }"
+          />
+          <OaNumberField
+            :model-value="optionalRate(tier.cache_write_price_per_m)"
+            :label="t('cacheWritePricePerM')"
+            placeholder="-1"
+            :min="-1"
+            :step="0.01"
+            @update:model-value="(v) => { tier.cache_write_price_per_m = v ?? -1; }"
+          />
+          <OaNumberField
+            :model-value="optionalRate(tier.cache_write_1h_price_per_m)"
+            :label="t('cacheWrite1hPricePerM')"
+            placeholder="-1"
+            :min="-1"
+            :step="0.01"
+            @update:model-value="(v) => { tier.cache_write_1h_price_per_m = v ?? -1; }"
+          />
+          <OaNumberField
+            :model-value="tier.multiplier && tier.multiplier > 0 ? tier.multiplier : null"
+            :label="t('tierMultiplier')"
+            placeholder="1"
+            :min="0"
+            :step="0.05"
+            @update:model-value="(v) => { tier.multiplier = v ?? 0; }"
+          />
+        </div>
+      </template>
     </AdminControlCard>
   </OaPanel>
 </template>

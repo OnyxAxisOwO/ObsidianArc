@@ -128,6 +128,11 @@ type Model struct {
 
 	Capabilities
 	Weights
+	Pricing
+	// EnablePromptCache turns on automatic prompt caching breakpoints for web
+	// chat sessions (Anthropic ephemeral breakpoints / OpenAI prompt_cache_key).
+	// Off by default so existing model routing and proxy requests are untouched.
+	EnablePromptCache bool `json:"enable_prompt_cache"`
 
 	CreatedAt int64 `json:"created_at"`
 	UpdatedAt int64 `json:"updated_at"`
@@ -183,11 +188,8 @@ const DefaultMaxOutput = 4096
 // settlement includes the actual input, reasoning and output, which can
 // exceed the deposit even when the request was admitted within its quota.
 func (m Model) ReservationEstimate() (tokens int64, credits float64) {
-	ceiling := DefaultMaxOutput
-	if m.MaxOutputTokens > 0 && m.MaxOutputTokens < DefaultMaxOutput {
-		ceiling = m.MaxOutputTokens
-	}
-	return int64(ceiling), m.Request + float64(ceiling)/1000*m.OutputToken
+	tokens, credits, _ = m.ReservationEstimateFor(0, 0, 0, 1)
+	return tokens, credits
 }
 
 // Spec is what the adapter layer needs. Derived here so the gateway does not
@@ -217,14 +219,11 @@ func (m Model) Prompt(instanceDefault string) string {
 	return instanceDefault
 }
 
-// Credits prices one completed request. Token weights are per thousand
-// tokens, so a weight of 1 means "one credit per 1000 tokens" and the numbers
-// an administrator types stay human-sized.
+// Credits prices one completed request. In legacy mode token weights are per
+// thousand tokens; in per_million mode rates are per million tokens with full
+// cache, thinking, tier and multiplier support.
 func (m Model) Credits(usage adapter.Usage) float64 {
-	return m.Request +
-		float64(usage.InputTokens)*m.InputToken/1000 +
-		float64(usage.OutputTokens)*m.OutputToken/1000 +
-		float64(usage.ReasoningTokens)*m.ReasoningToken/1000
+	return m.CalculateCost(usage, 1).Credits
 }
 
 var (
@@ -279,7 +278,11 @@ const columns = `m.id, m.provider_id, m.model_id, m.display_name, m.description,
 	m.request_weight, m.input_token_weight, m.output_token_weight, m.reasoning_token_weight,
 	m.created_at, m.updated_at, m.route_to_id, m.reasoning_style, m.hidden,
 	m.reasoning_tiers, m.api_name, m.auto_disabled, m.system_prompt, m.supports_image_gen,
-	m.supports_chat_image_gen, m.request_override, m.emulate_tools`
+	m.supports_chat_image_gen, m.request_override, m.emulate_tools,
+	m.pricing_mode, m.input_price_per_m, m.output_price_per_m, m.thinking_price_per_m,
+	m.cache_read_price_per_m, m.cache_write_price_per_m, m.cache_write_1h_price_per_m,
+	m.request_price, m.price_multiplier, m.pricing_tier_mode, m.pricing_tiers_json,
+	m.enable_prompt_cache`
 
 const withProvider = columns + `, p.name, p.kind`
 
@@ -312,27 +315,35 @@ type CreateInput struct {
 	GroupGrants *[]ModelGroupGrant
 	Capabilities
 	Weights
+	Pricing
+	EnablePromptCache bool
 }
 
 func (s *Store) Create(ctx context.Context, in CreateInput) (Model, error) {
+	pricing := in.Pricing
+	if pricing.isZero() {
+		pricing = defaultPricing()
+	}
 	record := Model{
-		ID:              id.New(),
-		ProviderID:      in.ProviderID,
-		ModelID:         in.ModelID,
-		APIName:         in.APIName,
-		SystemPrompt:    in.SystemPrompt,
-		DisplayName:     in.DisplayName,
-		Description:     in.Description,
-		Avatar:          in.Avatar,
-		Enabled:         in.Enabled,
-		Hidden:          in.Hidden,
-		SortOrder:       in.SortOrder,
-		RouteToID:       in.RouteToID,
-		ReasoningStyle:  in.ReasoningStyle,
-		ReasoningTiers:  in.ReasoningTiers,
-		RequestOverride: in.RequestOverride,
-		Capabilities:    in.Capabilities,
-		Weights:         in.Weights,
+		ID:                id.New(),
+		ProviderID:        in.ProviderID,
+		ModelID:           in.ModelID,
+		APIName:           in.APIName,
+		SystemPrompt:      in.SystemPrompt,
+		DisplayName:       in.DisplayName,
+		Description:       in.Description,
+		Avatar:            in.Avatar,
+		Enabled:           in.Enabled,
+		Hidden:            in.Hidden,
+		SortOrder:         in.SortOrder,
+		RouteToID:         in.RouteToID,
+		ReasoningStyle:    in.ReasoningStyle,
+		ReasoningTiers:    in.ReasoningTiers,
+		RequestOverride:   in.RequestOverride,
+		Capabilities:      in.Capabilities,
+		Weights:           in.Weights,
+		Pricing:           pricing,
+		EnablePromptCache: in.EnablePromptCache,
 	}
 	normalized, err := validate(record)
 	if err != nil {
@@ -379,8 +390,11 @@ func (s *Store) Create(ctx context.Context, in CreateInput) (Model, error) {
 			 supports_system_prompt, supports_tools, context_window, max_output_tokens,
 			 request_weight, input_token_weight, output_token_weight, reasoning_token_weight,
 			 created_at, updated_at, route_to_id, reasoning_style, reasoning_tiers, api_name, auto_disabled, system_prompt, supports_image_gen,
-			 supports_chat_image_gen, request_override, emulate_tools)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 supports_chat_image_gen, request_override, emulate_tools,
+			 pricing_mode, input_price_per_m, output_price_per_m, thinking_price_per_m,
+			 cache_read_price_per_m, cache_write_price_per_m, cache_write_1h_price_per_m,
+			 request_price, price_multiplier, pricing_tier_mode, pricing_tiers_json, enable_prompt_cache)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			record.ID, record.ProviderID, record.ModelID, record.DisplayName, record.Description,
 			record.Avatar, record.Enabled, record.Hidden, record.SortOrder,
 			record.SupportsReasoning, record.SupportsImages, record.SupportsVision,
@@ -389,7 +403,11 @@ func (s *Store) Create(ctx context.Context, in CreateInput) (Model, error) {
 			record.Request, record.InputToken, record.OutputToken, record.ReasoningToken,
 			record.CreatedAt, record.UpdatedAt, routeValue(record.RouteToID), record.ReasoningStyle,
 			encodeTiers(record.ReasoningTiers), record.APIName, record.AutoDisabled, record.SystemPrompt, record.SupportsImageGen,
-			record.SupportsChatImageGen, record.RequestOverride, record.EmulateTools)
+			record.SupportsChatImageGen, record.RequestOverride, record.EmulateTools,
+			record.PricingMode, record.InputPricePerM, record.OutputPricePerM, record.ThinkingPricePerM,
+			record.CacheReadPricePerM, record.CacheWritePricePerM, record.CacheWrite1hPricePerM,
+			record.RequestPrice, record.PriceMultiplier, record.PricingTierMode, encodePricingTiers(record.PricingTiers),
+			record.EnablePromptCache)
 		if err != nil {
 			return err
 		}
@@ -460,6 +478,19 @@ type Update struct {
 	InputTokenWeight     *float64
 	OutputTokenWeight    *float64
 	ReasoningTokenWeight *float64
+
+	PricingMode           *PricingMode
+	InputPricePerM        *float64
+	OutputPricePerM       *float64
+	ThinkingPricePerM     *float64
+	CacheReadPricePerM    *float64
+	CacheWritePricePerM   *float64
+	CacheWrite1hPricePerM *float64
+	RequestPrice          *float64
+	PriceMultiplier       *float64
+	PricingTierMode       *TierMode
+	PricingTiers          *[]PricingTier
+	EnablePromptCache     *bool
 }
 
 func (s *Store) Update(ctx context.Context, modelID string, in Update) (Model, error) {
@@ -547,6 +578,18 @@ func (s *Store) Update(ctx context.Context, modelID string, in Update) (Model, e
 		assign(&next.InputToken, in.InputTokenWeight)
 		assign(&next.OutputToken, in.OutputTokenWeight)
 		assign(&next.ReasoningToken, in.ReasoningTokenWeight)
+		assign(&next.PricingMode, in.PricingMode)
+		assign(&next.InputPricePerM, in.InputPricePerM)
+		assign(&next.OutputPricePerM, in.OutputPricePerM)
+		assign(&next.ThinkingPricePerM, in.ThinkingPricePerM)
+		assign(&next.CacheReadPricePerM, in.CacheReadPricePerM)
+		assign(&next.CacheWritePricePerM, in.CacheWritePricePerM)
+		assign(&next.CacheWrite1hPricePerM, in.CacheWrite1hPricePerM)
+		assign(&next.RequestPrice, in.RequestPrice)
+		assign(&next.PriceMultiplier, in.PriceMultiplier)
+		assign(&next.PricingTierMode, in.PricingTierMode)
+		assign(&next.PricingTiers, in.PricingTiers)
+		assign(&next.EnablePromptCache, in.EnablePromptCache)
 
 		next, err = validate(next)
 		if err != nil {
@@ -590,7 +633,11 @@ func (s *Store) Update(ctx context.Context, modelID string, in Update) (Model, e
 			emulate_tools = ?,
 			context_window = ?, max_output_tokens = ?,
 			request_weight = ?, input_token_weight = ?, output_token_weight = ?, reasoning_token_weight = ?,
-			route_to_id = ?, reasoning_style = ?, reasoning_tiers = ?, api_name = ?, auto_disabled = ?, system_prompt = ?, request_override = ?, updated_at = ?
+			route_to_id = ?, reasoning_style = ?, reasoning_tiers = ?, api_name = ?, auto_disabled = ?, system_prompt = ?, request_override = ?,
+			pricing_mode = ?, input_price_per_m = ?, output_price_per_m = ?, thinking_price_per_m = ?,
+			cache_read_price_per_m = ?, cache_write_price_per_m = ?, cache_write_1h_price_per_m = ?,
+			request_price = ?, price_multiplier = ?, pricing_tier_mode = ?, pricing_tiers_json = ?,
+			enable_prompt_cache = ?, updated_at = ?
 			WHERE id = ?`,
 			next.ModelID, next.DisplayName, next.Description, next.Avatar, next.Enabled, next.Hidden, next.SortOrder,
 			next.SupportsReasoning, next.SupportsImages, next.SupportsVision, next.SupportsStreaming,
@@ -599,7 +646,11 @@ func (s *Store) Update(ctx context.Context, modelID string, in Update) (Model, e
 			next.ContextWindow, next.MaxOutputTokens,
 			next.Request, next.InputToken, next.OutputToken, next.ReasoningToken,
 			routeValue(next.RouteToID), next.ReasoningStyle, encodeTiers(next.ReasoningTiers),
-			next.APIName, next.AutoDisabled, next.SystemPrompt, next.RequestOverride, next.UpdatedAt, modelID)
+			next.APIName, next.AutoDisabled, next.SystemPrompt, next.RequestOverride,
+			next.PricingMode, next.InputPricePerM, next.OutputPricePerM, next.ThinkingPricePerM,
+			next.CacheReadPricePerM, next.CacheWritePricePerM, next.CacheWrite1hPricePerM,
+			next.RequestPrice, next.PriceMultiplier, next.PricingTierMode, encodePricingTiers(next.PricingTiers),
+			next.EnablePromptCache, next.UpdatedAt, modelID)
 		if err != nil {
 			return err
 		}
@@ -1583,6 +1634,12 @@ func validate(record Model) (Model, error) {
 	record.OutputToken = clampWeight(record.OutputToken)
 	record.ReasoningToken = clampWeight(record.ReasoningToken)
 
+	pricing, err := normalizePricing(record.Pricing)
+	if err != nil {
+		return Model{}, err
+	}
+	record.Pricing = pricing
+
 	record.RequestOverride = strings.TrimSpace(record.RequestOverride)
 	if record.RequestOverride == "" {
 		record.RequestOverride = "{}"
@@ -1707,7 +1764,7 @@ type rowScanner = database.RowScanner
 // Usable, then whatever extra targets a query selects after those.
 func scan(row rowScanner, joined bool, withUsable bool, extra ...any) (Model, error) {
 	var record Model
-	var tiers string
+	var tiers, pricingTiers string
 	// NULL rather than empty, because the column carries a foreign key:
 	// deleting a route's target clears it instead of leaving a dangling id.
 	var route sql.NullString
@@ -1722,6 +1779,10 @@ func scan(row rowScanner, joined bool, withUsable bool, extra ...any) (Model, er
 		&record.Hidden, &tiers, &record.APIName, &record.AutoDisabled, &record.SystemPrompt,
 		&record.SupportsImageGen, &record.SupportsChatImageGen, &record.RequestOverride,
 		&record.EmulateTools,
+		&record.PricingMode, &record.InputPricePerM, &record.OutputPricePerM, &record.ThinkingPricePerM,
+		&record.CacheReadPricePerM, &record.CacheWritePricePerM, &record.CacheWrite1hPricePerM,
+		&record.RequestPrice, &record.PriceMultiplier, &record.PricingTierMode, &pricingTiers,
+		&record.EnablePromptCache,
 	}
 	if joined {
 		targets = append(targets, &record.ProviderName, &record.ProviderKind)
@@ -1738,6 +1799,7 @@ func scan(row rowScanner, joined bool, withUsable bool, extra ...any) (Model, er
 	}
 	record.RouteToID = route.String
 	record.ReasoningTiers = decodeTiers(record.ID, tiers)
+	record.PricingTiers = decodePricingTiers(record.ID, pricingTiers)
 	return record, nil
 }
 

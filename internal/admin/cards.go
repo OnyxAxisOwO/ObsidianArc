@@ -89,8 +89,12 @@ func (h *Handlers) grantCards(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := h.users.ByID(r.Context(), nil, userID); err != nil {
+	target, err := h.users.ByID(r.Context(), nil, userID)
+	if err != nil {
 		return translateUserError(err)
+	}
+	if target.IsAdmin() && !auth.MustUser(r.Context()).CanManageAdmin(target) {
+		return permissionDenied()
 	}
 
 	var body struct {

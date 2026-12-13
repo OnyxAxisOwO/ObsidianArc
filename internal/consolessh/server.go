@@ -171,8 +171,9 @@ type Server struct {
 	// until the deadline expired.
 	conns map[net.Conn]struct{}
 
-	sem chan struct{} // nil when MaxSessions == 0 (unlimited)
-	wg  sync.WaitGroup
+	sem         chan struct{} // nil when MaxSessions == 0 (unlimited)
+	nonAdminSem chan struct{} // caps ordinary accounts below MaxSessions so admins keep headroom
+	wg          sync.WaitGroup
 
 	// Sessions held per account, so one account cannot take every slot.
 	perAccount map[string]int
@@ -244,6 +245,14 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.MaxSessions > 0 {
 		srv.sem = make(chan struct{}, cfg.MaxSessions)
+		// Reserve a slice of global SSH slots exclusively for administrators so
+		// ordinary member accounts cannot lock operators out of the SSH console.
+		if cfg.MaxSessions > 2 {
+			reserved := max(2, cfg.MaxSessions/4)
+			if nonAdminCap := cfg.MaxSessions - reserved; nonAdminCap > 0 {
+				srv.nonAdminSem = make(chan struct{}, nonAdminCap)
+			}
+		}
 	}
 
 	sshConfig := &ssh.ServerConfig{
@@ -600,7 +609,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			_ = newChannel.Reject(ssh.ResourceShortage, "too many concurrent console sessions for this account")
 			continue
 		}
-		if !s.acquireSlot() {
+		if !s.acquireSlotFor(actor) {
 			s.releaseAccountSlot(actor.ID)
 			_ = newChannel.Reject(ssh.ResourceShortage, "too many concurrent console sessions")
 			continue
@@ -608,7 +617,7 @@ func (s *Server) handleConn(conn net.Conn) {
 
 		channel, requests, err := newChannel.Accept()
 		if err != nil {
-			s.releaseSlot()
+			s.releaseSlotFor(actor)
 			s.releaseAccountSlot(actor.ID)
 			continue
 		}
@@ -619,7 +628,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			// Shutdown has taken its snapshot of the sessions, so this one would
 			// outlive it. Refuse it, and the connection goes with the handler.
 			_ = channel.Close()
-			s.releaseSlot()
+			s.releaseSlotFor(actor)
 			s.releaseAccountSlot(actor.ID)
 			return
 		}
@@ -627,7 +636,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			defer s.releaseSlot()
+			defer s.releaseSlotFor(actor)
 			defer s.releaseAccountSlot(actor.ID)
 			defer s.removeSession(sess)
 			defer idle.sessionEnded()
@@ -760,6 +769,30 @@ func (s *Server) removeConn(conn net.Conn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.conns, conn)
+}
+
+func (s *Server) acquireSlotFor(actor user.User) bool {
+	if !actor.IsAdmin() && s.nonAdminSem != nil {
+		select {
+		case s.nonAdminSem <- struct{}{}:
+		default:
+			return false
+		}
+	}
+	if !s.acquireSlot() {
+		if !actor.IsAdmin() && s.nonAdminSem != nil {
+			<-s.nonAdminSem
+		}
+		return false
+	}
+	return true
+}
+
+func (s *Server) releaseSlotFor(actor user.User) {
+	s.releaseSlot()
+	if !actor.IsAdmin() && s.nonAdminSem != nil {
+		<-s.nonAdminSem
+	}
 }
 
 func (s *Server) acquireSlot() bool {
