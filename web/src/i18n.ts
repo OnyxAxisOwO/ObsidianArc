@@ -1246,6 +1246,22 @@ const en = {
   pricingTiersLabel: 'Context tiers',
   pricingTierFlat: 'Flat',
   pricingTierProgressive: 'Progressive',
+  modelSquare: 'Model Square',
+  pricingSearch: 'Search models',
+  pricingReasoning: 'Reasoning',
+  pricingVision: 'Vision',
+  pricingTools: 'Tools',
+  pricingImages: 'Images',
+  pricingInput: 'Input',
+  pricingOutput: 'Output',
+  pricingThinking: 'Thinking',
+  pricingTiered: 'Tiered pricing',
+  pricingBadgeOpenAI: 'OpenAI',
+  pricingBadgeResponses: 'Responses',
+  pricingBadgeAnthropic: 'Anthropic',
+  pricingEmpty: 'No models match these filters.',
+  pricingYourGroup: 'Your group',
+  pricingLoadFailed: 'Could not load the model square.',
 } as const;
 
 // The keys only the backoffice names are typed here like every other, but

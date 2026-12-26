@@ -64,12 +64,12 @@ afterEach(() => {
 describe('the account menu sections', () => {
   it('groups every entry under its section, with the way out at the foot', async () => {
     adopt({ ...member, role: 'super_admin' });
-    site.value = { ...siteInfo.value, health_show_users: true, leaderboard_show_users: true };
+    site.value = { ...siteInfo.value, health_show_users: true, leaderboard_show_users: true, pricing_enabled: true };
     const menu = await openMenu({ ...member, role: 'super_admin', allow_terminal: true });
 
     expect(sections(menu)).toEqual([
       [t('account'), [t('settings'), t('navUsage'), t('archivedConversations')]],
-      [t('acctMenuTools'), [t('imageLab'), t('apiKeys'), t('navTerminal')]],
+      [t('acctMenuTools'), [t('imageLab'), t('apiKeys'), t('modelSquare'), t('navTerminal')]],
       [t('acctMenuCommunity'), [t('uptimeTitle'), t('leaderboardTitle')]],
       [t('acctMenuSupport'), [t('feedback'), t('about')]],
     ]);
@@ -104,10 +104,27 @@ describe('the account menu sections', () => {
 
   it('drops the terminal from the tools when the group has it switched off', async () => {
     adopt(member);
+    site.value = { ...siteInfo.value, pricing_enabled: true };
     const menu = await openMenu({ ...member, allow_terminal: false });
     const tools = sections(menu).find(([label]) => label === t('acctMenuTools'))!;
 
-    expect(tools[1]).toEqual([t('imageLab'), t('apiKeys')]);
+    expect(tools[1]).toEqual([t('imageLab'), t('apiKeys'), t('modelSquare')]);
+  });
+
+  it('offers the model square only when the square is enabled', async () => {
+    adopt(member);
+    site.value = { ...siteInfo.value, pricing_enabled: false };
+    let menu = await openMenu(member);
+    let tools = sections(menu).find(([label]) => label === t('acctMenuTools'))!;
+    expect(tools[1]).not.toContain(t('modelSquare'));
+
+    app?.unmount();
+    document.body.textContent = '';
+    app = undefined;
+    site.value = { ...siteInfo.value, pricing_enabled: true };
+    menu = await openMenu(member);
+    tools = sections(menu).find(([label]) => label === t('acctMenuTools'))!;
+    expect(tools[1]).toContain(t('modelSquare'));
   });
 
   it('drops the community section, label and all, when neither entry is published', async () => {

@@ -111,6 +111,7 @@ const EMPTY_BODIES: Array<[RegExp, unknown]> = [
   [/\/api\/usage\/cards/, { cards: [] }],
   [/\/api\/usage\/me$/, { unlimited: true, windows: [] }],
   [/\/api\/models/, { models: [] }],
+  [/\/api\/pricing/, { models: [], groups: [{ name: 'Default', billing_multiplier: 1 }], default_group: 'Default' }],
 ];
 
 // The table is read top-down, and `/usage` also matches `/usage/records`, so
@@ -267,6 +268,26 @@ describe('the application, mounted', () => {
 
   it('sends a visitor asking for a panel to the sign-in card', async () => {
     await mountAt('/keys');
+    expect(router.currentRoute.value.path).toBe('/login');
+  });
+
+  it('renders the model square for an anonymous visitor when published', async () => {
+    site.value = { ...siteInfo.value, pricing_enabled: true, pricing_public: true };
+    await mountAt('/pricing');
+    expect(router.currentRoute.value.path).toBe('/pricing');
+    expect(host.querySelector('.oa-pricing')).not.toBeNull();
+  });
+
+  it('sends a signed-out visitor to sign-in when the model square is not public', async () => {
+    site.value = { ...siteInfo.value, pricing_enabled: true, pricing_public: false };
+    await mountAt('/pricing');
+    expect(router.currentRoute.value.path).toBe('/login');
+    expect(router.currentRoute.value.query['next']).toBe('/pricing');
+  });
+
+  it('takes a disabled model square away without looping', async () => {
+    site.value = { ...siteInfo.value, pricing_enabled: false, pricing_public: true };
+    await mountAt('/pricing');
     expect(router.currentRoute.value.path).toBe('/login');
   });
 

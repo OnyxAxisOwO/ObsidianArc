@@ -55,6 +55,8 @@ const FALLBACK_SITE: SiteInfo = {
   health_show_users: false,
   leaderboard_show_users: false,
   web_search: false,
+  pricing_enabled: false,
+  pricing_public: false,
   setup_required: false,
   require_email: false,
   email_domains: [],

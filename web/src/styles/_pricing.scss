@@ -1,0 +1,293 @@
+@use 'mixins' as *;
+
+/* The model square. Every selector is under .oa-pricing because this sheet
+ * arrives with the lazy PricingView chunk; test/bundle.test.ts holds that no
+ * shared class would be left unstyled for a screen that never opened it.
+ * Colours come from the --ai-* tokens only, so the page follows the site
+ * theme and the reader's accent. */
+
+.oa-pricing {
+  height: 100%;
+  overflow-y: auto;
+  background: var(--ai-surface-container-low);
+  color: var(--ai-text);
+}
+
+.oa-pricing .oa-pricing-head {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 22px;
+  background: color-mix(in srgb, var(--ai-surface-container) 86%, transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 1px 0 var(--ai-border);
+}
+
+.oa-pricing .oa-pricing-brand {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.oa-pricing .oa-pricing-site {
+  color: var(--ai-text-secondary);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oa-pricing .oa-pricing-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.oa-pricing .oa-pricing-link,
+.oa-pricing .oa-pricing-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--ai-field-bg);
+  color: var(--ai-text);
+  font: inherit;
+  font-size: 12.5px;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.2s var(--ai-ease-out);
+}
+
+.oa-pricing .oa-pricing-link:hover,
+.oa-pricing .oa-pricing-btn:hover {
+  background: var(--ai-field-bg-hover);
+}
+
+.oa-pricing .oa-pricing-link:focus-visible,
+.oa-pricing .oa-pricing-btn:focus-visible,
+.oa-pricing .oa-pricing-chip:focus-visible,
+.oa-pricing .oa-pricing-copy:focus-visible {
+  @include focus-ring;
+}
+
+.oa-pricing .oa-pricing-main {
+  display: grid;
+  gap: 20px;
+  width: 100%;
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 24px 22px 48px;
+  box-sizing: border-box;
+}
+
+.oa-pricing .oa-pricing-controls {
+  display: grid;
+  gap: 10px;
+}
+
+.oa-pricing .oa-pricing-search {
+  width: 100%;
+  max-width: 360px;
+}
+
+.oa-pricing .oa-pricing-search .oa-search {
+  width: 100%;
+}
+
+.oa-pricing .oa-pricing-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.oa-pricing .oa-pricing-chip {
+  padding: 7px 13px;
+  border: none;
+  border-radius: 999px;
+  background: var(--ai-field-bg);
+  color: var(--ai-text);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition:
+    background-color 0.2s var(--ai-ease-out),
+    color 0.2s var(--ai-ease-out);
+}
+
+.oa-pricing .oa-pricing-chip:hover {
+  background: var(--ai-field-bg-hover);
+}
+
+.oa-pricing .oa-pricing-chip.active {
+  background: var(--ai-primary);
+  color: var(--ai-primary-text);
+}
+
+.oa-pricing .oa-pricing-note {
+  margin: 0;
+  color: var(--ai-text-secondary);
+  font-size: 12px;
+}
+
+.oa-pricing .oa-pricing-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.oa-pricing .oa-pricing-card {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 18px;
+  border: 1px solid var(--ai-border);
+  border-radius: 18px;
+  background: var(--ai-surface-card);
+  min-width: 0;
+}
+
+.oa-pricing .oa-pricing-card-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.oa-pricing .oa-pricing-card-name {
+  flex: 1;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.oa-pricing .oa-pricing-id {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 11px;
+  background: var(--ai-surface-container);
+  min-width: 0;
+}
+
+.oa-pricing .oa-pricing-id code {
+  color: var(--ai-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.oa-pricing .oa-pricing-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 5px 9px;
+  border: none;
+  border-radius: 999px;
+  background: var(--ai-field-bg);
+  color: var(--ai-text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.2s var(--ai-ease-out);
+}
+
+.oa-pricing .oa-pricing-copy:hover {
+  background: var(--ai-field-bg-hover);
+}
+
+.oa-pricing .oa-pricing-desc {
+  margin: 0;
+  color: var(--ai-text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.oa-pricing .oa-pricing-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.oa-pricing .oa-pricing-badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--ai-badge-bg);
+  color: var(--ai-badge-text);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.oa-pricing .oa-pricing-badge.muted {
+  background: var(--ai-surface-container-high);
+  color: var(--ai-text-secondary);
+}
+
+.oa-pricing .oa-pricing-rates {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-top: 4px;
+  border-top: 1px solid var(--ai-border);
+}
+
+.oa-pricing .oa-pricing-rate {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.oa-pricing .oa-pricing-rate dt {
+  color: var(--ai-text-secondary);
+}
+
+.oa-pricing .oa-pricing-rate dd {
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.oa-pricing .oa-pricing-unit {
+  margin: 0;
+  color: var(--ai-text-secondary);
+  font-size: 11px;
+}
+
+.oa-pricing .oa-pricing-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  padding: 48px 16px;
+  color: var(--ai-text-secondary);
+  font-size: 13px;
+  text-align: center;
+}
+
+@media (max-width: 640px) {
+  .oa-pricing .oa-pricing-head {
+    padding: 12px 16px;
+  }
+
+  .oa-pricing .oa-pricing-main {
+    padding: 18px 16px 36px;
+  }
+
+  .oa-pricing .oa-pricing-search {
+    max-width: none;
+  }
+}
