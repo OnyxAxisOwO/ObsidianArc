@@ -19,6 +19,7 @@ const MODEL: AvailableModel = {
   supports_reasoning: false, supports_images: false, supports_vision: false,
   supports_streaming: true, supports_system_prompt: true, supports_tools: true,
   supports_image_gen: false, supports_chat_image_gen: false,
+  supports_tts: false, supports_asr: false,
   context_window: 0, max_output_tokens: 0,
 };
 let unmount: (() => void) | undefined;

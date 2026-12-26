@@ -2,7 +2,7 @@
 // What a new conversation starts with.
 
 import { computed, onMounted, ref } from 'vue';
-import { stopsFor, stopFor, type AvailableModel } from '@/chat/useModels';
+import { isAudioModel, stopsFor, stopFor, type AvailableModel } from '@/chat/useModels';
 import { api } from '@/api/client';
 import OaField from '@/components/OaField.vue';
 import OaGroup from '@/components/OaGroup.vue';
@@ -57,7 +57,7 @@ const statsAllowed = computed(() => currentUser.value?.allow_stats !== false);
 onMounted(() => {
   void api.get<{ models: AvailableModel[] }>('/api/models')
     .then(({ models: list }) => {
-      const usable = list.filter((entry) => entry.usable !== false);
+      const usable = list.filter((entry) => entry.usable !== false && !isAudioModel(entry));
       models.value = usable;
       // Only if it is still on the list: a model that has since been withdrawn
       // would otherwise leave the control naming nothing.

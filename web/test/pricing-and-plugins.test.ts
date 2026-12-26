@@ -185,6 +185,8 @@ describe('ModelInfo pricing details', () => {
       supports_tools: true,
       supports_image_gen: false,
       supports_chat_image_gen: false,
+      supports_tts: false,
+      supports_asr: false,
       context_window: 1000000,
       max_output_tokens: 16384,
       pricing: {

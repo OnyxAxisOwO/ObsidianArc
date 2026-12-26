@@ -110,6 +110,7 @@ describe('AdminModels, several at once and in place', () => {
     route_to_id: '', reasoning_style: '', reasoning_tiers: [],
     supports_reasoning: false, supports_images: false, supports_vision: false, supports_streaming: true,
     supports_system_prompt: true, supports_tools: false, supports_image_gen: false, supports_chat_image_gen: false,
+    supports_tts: false, supports_asr: false,
     emulate_tools: false, context_window: 0, max_output_tokens: 0,
     request_weight: 0, input_token_weight: 1, output_token_weight: 1, reasoning_token_weight: 1,
     ...over,
@@ -350,6 +351,7 @@ describe('AdminModels, what the filter hides', () => {
     route_to_id: '', reasoning_style: '', reasoning_tiers: [],
     supports_reasoning: false, supports_images: false, supports_vision: false, supports_streaming: true,
     supports_system_prompt: true, supports_tools: false, supports_image_gen: false, supports_chat_image_gen: false,
+    supports_tts: false, supports_asr: false,
     emulate_tools: false, context_window: 0, max_output_tokens: 0,
     request_weight: 0, input_token_weight: 1, output_token_weight: 1, reasoning_token_weight: 1,
   });

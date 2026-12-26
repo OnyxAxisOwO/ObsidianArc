@@ -449,8 +449,8 @@ They drifted to nearly double once because nobody re-ran the build.
 
 Current: 28.59 MB binary (this repository ships no plugin; 2.8 MB of it is
 the plugin runtime, 0.43 MB the brotli copies of the frontend the
-build writes for the server to send, and 0.41 MB the embedded zone database); to open the chat, 174.52 kB on the wire
-to a browser that takes brotli and 207.24 kB to one that takes only gzip, which
+build writes for the server to send, and 0.41 MB the embedded zone database); to open the chat, 174.61 kB on the wire
+to a browser that takes brotli and 207.28 kB to one that takes only gzip, which
 is the figure the budget holds (the build's own gzip column is not quoted:
 Node's zlib gives a few hundred bytes more or less on another CPU),
 against a target of 135. The target used to be 80 and
@@ -467,7 +467,7 @@ front page and the landing page travel with their chunks — so a static import 
 `views/LandingView.vue`, `i18n.zh`, `i18n.admin`, `i18n.admin.zh`,
 `styles/admin.scss` or `chat/math` from the main graph — or `i18n.admin.zh`
 from the backoffice's — silently undoes one of those splits. The Chinese
-dictionary is 21.16 kB on the wire; the backoffice's Chinese, 39.42 kB, is
+dictionary is 21.47 kB on the wire; the backoffice's Chinese, 40.29 kB, is
 fetched only when a Chinese reader opens the backoffice or an administrator
 switches to Chinese inside it, and the backoffice's route waits for it so its
 first render is already translated. `web/src/lib/format.ts` holds

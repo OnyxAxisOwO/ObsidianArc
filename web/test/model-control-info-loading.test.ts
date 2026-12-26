@@ -22,7 +22,7 @@ it('keeps the list until details load, then replaces its face and returns to the
     id: 'model', display_name: 'Alpha', api_name: 'alpha-api', description: '', avatar: '',
     supports_reasoning: false, supports_images: false, supports_vision: false, supports_streaming: true,
     supports_system_prompt: true, supports_tools: false, supports_image_gen: false,
-    supports_chat_image_gen: false, context_window: 0, max_output_tokens: 0,
+    supports_chat_image_gen: false, supports_tts: false, supports_asr: false, context_window: 0, max_output_tokens: 0,
   }];
   selectedID.value = 'model';
   const host = document.createElement('div');

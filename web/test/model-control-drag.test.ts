@@ -23,6 +23,7 @@ const model = {
   supports_tools: false,
   supports_image_gen: false,
   supports_chat_image_gen: false,
+  supports_tts: false, supports_asr: false,
   context_window: 0,
   max_output_tokens: 0,
 };

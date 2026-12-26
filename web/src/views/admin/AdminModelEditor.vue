@@ -121,6 +121,20 @@ function setImageGen(on: boolean): void {
   if (on && !form.value.requestWeight) form.value.requestWeight = 1;
 }
 
+// Audio models have the same shape of cost as image models: there are no
+// tokens to charge for, so the per-request weight is the whole price. Seed it
+// when either audio switch turns on rather than saving a free model.
+function setTTS(on: boolean): void {
+  form.value.tts = on;
+  if (on && !form.value.requestWeight) form.value.requestWeight = 1;
+}
+
+function setASR(on: boolean): void {
+  form.value.asr = on;
+  if (on && !form.value.requestWeight) form.value.requestWeight = 1;
+}
+
+
 // Computed so a render does not hand the select a new array, and so the
 // labels follow a change of language.
 const reasoningStyleChoices = computed(() => [
@@ -306,6 +320,18 @@ defineExpose({
         v-model="form.chatImageGen"
         :label="t('capChatImageGen')"
         :hint="t('capChatImageGenHint')"
+      />
+      <OaSwitchField
+        :model-value="form.tts"
+        :label="t('capTTS')"
+        :hint="t('capTTSHint')"
+        @update:model-value="setTTS"
+      />
+      <OaSwitchField
+        :model-value="form.asr"
+        :label="t('capASR')"
+        :hint="t('capASRHint')"
+        @update:model-value="setASR"
       />
       <OaSwitchField v-model="form.reasoning" :label="t('capReasoning')" :hint="t('capReasoningHint')" />
       <OaSwitchField v-model="form.images" :label="t('capImages')" :hint="t('capImagesHint')" />

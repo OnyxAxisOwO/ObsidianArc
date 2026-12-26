@@ -22,7 +22,7 @@ import { useLatestTimeout } from '@/composables/useLatestTimeout';
 import { IconChevron, IconChevronRight, IconInfo } from '@/icons';
 import { matchesSearch } from '@/lib/search';
 import {
-  currentModel, models, reasoning, selectModel, setReasoning, stopFor, stopsFor,
+  chatModels, currentModel, models, reasoning, selectModel, setReasoning, stopFor, stopsFor,
   type AvailableModel,
 } from './useModels';
 
@@ -268,7 +268,7 @@ const query = ref('');
 /** The row the keyboard is on, by its place in the filtered list. */
 const highlight = ref(0);
 
-const filtered = computed(() => models.value.filter(
+const filtered = computed(() => chatModels.value.filter(
   (entry) => matchesSearch(query.value, entry.display_name, entry.description ?? ''),
 ));
 
