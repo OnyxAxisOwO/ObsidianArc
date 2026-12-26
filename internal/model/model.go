@@ -49,6 +49,12 @@ type Capabilities struct {
 	// every model that predates the split: generating happens in the lab
 	// unless somebody says this model does it in the transcript too.
 	SupportsChatImageGen bool `json:"supports_chat_image_gen"`
+	// The model serves /v1/audio/speech (text-to-speech). Marking it here is
+	// what lets the endpoint call it at all, and what keeps it out of the chat
+	// composer's picker: a speech endpoint is not a chat endpoint.
+	SupportsTTS bool `json:"supports_tts"`
+	// The model serves /v1/audio/transcriptions (speech-to-text).
+	SupportsASR bool `json:"supports_asr"`
 	// Its upstream drops the tools instead of honouring them, so they are
 	// written into the prompt and the call is read back out of the answer.
 	// A property of the endpoint, not of the model, which is why it is not
@@ -278,7 +284,7 @@ const columns = `m.id, m.provider_id, m.model_id, m.display_name, m.description,
 	m.request_weight, m.input_token_weight, m.output_token_weight, m.reasoning_token_weight,
 	m.created_at, m.updated_at, m.route_to_id, m.reasoning_style, m.hidden,
 	m.reasoning_tiers, m.api_name, m.auto_disabled, m.system_prompt, m.supports_image_gen,
-	m.supports_chat_image_gen, m.request_override, m.emulate_tools,
+	m.supports_chat_image_gen, m.supports_tts, m.supports_asr, m.request_override, m.emulate_tools,
 	m.pricing_mode, m.input_price_per_m, m.output_price_per_m, m.thinking_price_per_m,
 	m.cache_read_price_per_m, m.cache_write_price_per_m, m.cache_write_1h_price_per_m,
 	m.request_price, m.price_multiplier, m.pricing_tier_mode, m.pricing_tiers_json,
@@ -390,11 +396,11 @@ func (s *Store) Create(ctx context.Context, in CreateInput) (Model, error) {
 			 supports_system_prompt, supports_tools, context_window, max_output_tokens,
 			 request_weight, input_token_weight, output_token_weight, reasoning_token_weight,
 			 created_at, updated_at, route_to_id, reasoning_style, reasoning_tiers, api_name, auto_disabled, system_prompt, supports_image_gen,
-			 supports_chat_image_gen, request_override, emulate_tools,
+			 supports_chat_image_gen, supports_tts, supports_asr, request_override, emulate_tools,
 			 pricing_mode, input_price_per_m, output_price_per_m, thinking_price_per_m,
 			 cache_read_price_per_m, cache_write_price_per_m, cache_write_1h_price_per_m,
 			 request_price, price_multiplier, pricing_tier_mode, pricing_tiers_json, enable_prompt_cache)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			record.ID, record.ProviderID, record.ModelID, record.DisplayName, record.Description,
 			record.Avatar, record.Enabled, record.Hidden, record.SortOrder,
 			record.SupportsReasoning, record.SupportsImages, record.SupportsVision,
@@ -403,7 +409,7 @@ func (s *Store) Create(ctx context.Context, in CreateInput) (Model, error) {
 			record.Request, record.InputToken, record.OutputToken, record.ReasoningToken,
 			record.CreatedAt, record.UpdatedAt, routeValue(record.RouteToID), record.ReasoningStyle,
 			encodeTiers(record.ReasoningTiers), record.APIName, record.AutoDisabled, record.SystemPrompt, record.SupportsImageGen,
-			record.SupportsChatImageGen, record.RequestOverride, record.EmulateTools,
+			record.SupportsChatImageGen, record.SupportsTTS, record.SupportsASR, record.RequestOverride, record.EmulateTools,
 			record.PricingMode, record.InputPricePerM, record.OutputPricePerM, record.ThinkingPricePerM,
 			record.CacheReadPricePerM, record.CacheWritePricePerM, record.CacheWrite1hPricePerM,
 			record.RequestPrice, record.PriceMultiplier, record.PricingTierMode, encodePricingTiers(record.PricingTiers),
@@ -470,6 +476,8 @@ type Update struct {
 	SupportsTools        *bool
 	SupportsImageGen     *bool
 	SupportsChatImageGen *bool
+	SupportsTTS          *bool
+	SupportsASR          *bool
 	EmulateTools         *bool
 	ContextWindow        *int
 	MaxOutputTokens      *int
@@ -571,6 +579,8 @@ func (s *Store) Update(ctx context.Context, modelID string, in Update) (Model, e
 		assign(&next.SupportsTools, in.SupportsTools)
 		assign(&next.SupportsImageGen, in.SupportsImageGen)
 		assign(&next.SupportsChatImageGen, in.SupportsChatImageGen)
+		assign(&next.SupportsTTS, in.SupportsTTS)
+		assign(&next.SupportsASR, in.SupportsASR)
 		assign(&next.EmulateTools, in.EmulateTools)
 		assign(&next.ContextWindow, in.ContextWindow)
 		assign(&next.MaxOutputTokens, in.MaxOutputTokens)
@@ -630,6 +640,7 @@ func (s *Store) Update(ctx context.Context, modelID string, in Update) (Model, e
 			model_id = ?, display_name = ?, description = ?, avatar = ?, enabled = ?, hidden = ?, sort_order = ?,
 			supports_reasoning = ?, supports_images = ?, supports_vision = ?, supports_streaming = ?,
 			supports_system_prompt = ?, supports_tools = ?, supports_image_gen = ?, supports_chat_image_gen = ?,
+			supports_tts = ?, supports_asr = ?,
 			emulate_tools = ?,
 			context_window = ?, max_output_tokens = ?,
 			request_weight = ?, input_token_weight = ?, output_token_weight = ?, reasoning_token_weight = ?,
@@ -642,6 +653,7 @@ func (s *Store) Update(ctx context.Context, modelID string, in Update) (Model, e
 			next.ModelID, next.DisplayName, next.Description, next.Avatar, next.Enabled, next.Hidden, next.SortOrder,
 			next.SupportsReasoning, next.SupportsImages, next.SupportsVision, next.SupportsStreaming,
 			next.SupportsSystemPrompt, next.SupportsTools, next.SupportsImageGen, next.SupportsChatImageGen,
+			next.SupportsTTS, next.SupportsASR,
 			next.EmulateTools,
 			next.ContextWindow, next.MaxOutputTokens,
 			next.Request, next.InputToken, next.OutputToken, next.ReasoningToken,
@@ -1777,7 +1789,7 @@ func scan(row rowScanner, joined bool, withUsable bool, extra ...any) (Model, er
 		&record.Request, &record.InputToken, &record.OutputToken, &record.ReasoningToken,
 		&record.CreatedAt, &record.UpdatedAt, &route, &record.ReasoningStyle,
 		&record.Hidden, &tiers, &record.APIName, &record.AutoDisabled, &record.SystemPrompt,
-		&record.SupportsImageGen, &record.SupportsChatImageGen, &record.RequestOverride,
+		&record.SupportsImageGen, &record.SupportsChatImageGen, &record.SupportsTTS, &record.SupportsASR, &record.RequestOverride,
 		&record.EmulateTools,
 		&record.PricingMode, &record.InputPricePerM, &record.OutputPricePerM, &record.ThinkingPricePerM,
 		&record.CacheReadPricePerM, &record.CacheWritePricePerM, &record.CacheWrite1hPricePerM,

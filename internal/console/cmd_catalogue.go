@@ -459,6 +459,8 @@ func init() {
 				{"supports_tools", yesNo(asBoolVal(m["supports_tools"]))},
 				{"supports_image_gen", yesNo(asBoolVal(m["supports_image_gen"]))},
 				{"supports_chat_image_gen", yesNo(asBoolVal(m["supports_chat_image_gen"]))},
+				{"supports_tts", yesNo(asBoolVal(m["supports_tts"]))},
+				{"supports_asr", yesNo(asBoolVal(m["supports_asr"]))},
 				{"emulate_tools", yesNo(asBoolVal(m["emulate_tools"]))},
 				{"request_override", asStr(m["request_override"])},
 				{"sort_order", formatNumber(asNum(m["sort_order"]))}, {"created_at", formatMS(m["created_at"])},
@@ -568,6 +570,8 @@ func init() {
 		body.boolv(rt, "supports-tools", "supports_tools")
 		body.boolv(rt, "supports-image-gen", "supports_image_gen")
 		body.boolv(rt, "supports-chat-image-gen", "supports_chat_image_gen")
+		body.boolv(rt, "supports-tts", "supports_tts")
+		body.boolv(rt, "supports-asr", "supports_asr")
 		body.boolv(rt, "emulate-tools", "emulate_tools")
 		body.str(rt, "request-override", "request_override")
 		return body, nil

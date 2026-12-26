@@ -266,6 +266,8 @@ type modelRequest struct {
 	SupportsTools        *bool `json:"supports_tools"`
 	SupportsImageGen     *bool `json:"supports_image_gen"`
 	SupportsChatImageGen *bool `json:"supports_chat_image_gen"`
+	SupportsTTS          *bool `json:"supports_tts"`
+	SupportsASR          *bool `json:"supports_asr"`
 	EmulateTools         *bool `json:"emulate_tools"`
 	ContextWindow        *int  `json:"context_window"`
 	MaxOutputTokens      *int  `json:"max_output_tokens"`
@@ -312,6 +314,8 @@ func (body modelRequest) update() model.Update {
 		SupportsTools:         body.SupportsTools,
 		SupportsImageGen:      body.SupportsImageGen,
 		SupportsChatImageGen:  body.SupportsChatImageGen,
+		SupportsTTS:           body.SupportsTTS,
+		SupportsASR:           body.SupportsASR,
 		EmulateTools:          body.EmulateTools,
 		ContextWindow:         body.ContextWindow,
 		MaxOutputTokens:       body.MaxOutputTokens,
@@ -379,6 +383,8 @@ func (body modelRequest) createInput() model.CreateInput {
 	setIf(&in.SupportsTools, u.SupportsTools)
 	setIf(&in.SupportsImageGen, u.SupportsImageGen)
 	setIf(&in.SupportsChatImageGen, u.SupportsChatImageGen)
+	setIf(&in.SupportsTTS, u.SupportsTTS)
+	setIf(&in.SupportsASR, u.SupportsASR)
 	setIf(&in.EmulateTools, u.EmulateTools)
 	setIf(&in.ContextWindow, u.ContextWindow)
 	setIf(&in.MaxOutputTokens, u.MaxOutputTokens)
