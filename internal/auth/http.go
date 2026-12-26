@@ -247,11 +247,15 @@ func (h *Handlers) site(w http.ResponseWriter, r *http.Request) error {
 		"auth_card_position": h.settings.AuthCardPosition(),
 		// An empty instance always accepts the first account, whatever the
 		// setting says; that account becomes the administrator.
-		"legal_documents":             h.settings.LegalDocuments(),
-		"registration_enabled":        !populated || h.settings.Bool(settings.RegistrationEnabled),
-		"setup_required":              !populated,
-		"health_show_users":           h.settings.Bool(settings.HealthShowUsers),
-		"leaderboard_show_users":      h.settings.Bool(settings.LeaderboardShowUsers),
+		"legal_documents":        h.settings.LegalDocuments(),
+		"registration_enabled":   !populated || h.settings.Bool(settings.RegistrationEnabled),
+		"setup_required":         !populated,
+		"health_show_users":      h.settings.Bool(settings.HealthShowUsers),
+		"leaderboard_show_users": h.settings.Bool(settings.LeaderboardShowUsers),
+		// The model square decides its route and API from these before any
+		// session exists, so they travel with the other public switches.
+		"pricing_enabled":             h.settings.Bool(settings.PricingEnabled),
+		"pricing_public":              h.settings.Bool(settings.PricingPublic),
 		"ascii_field":                 h.settings.Bool(settings.ThemeAsciiField),
 		"allow_archive_conversations": allowArchive,
 		// Whether the composer should offer the per-message search switch.

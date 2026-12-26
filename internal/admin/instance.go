@@ -342,6 +342,8 @@ var writableSettings = map[string]bool{
 	settings.WebSearchEndpoint:          true,
 	settings.WebSearchResults:           true,
 	settings.APIEnabled:                 true,
+	settings.PricingEnabled:             true,
+	settings.PricingPublic:              true,
 	settings.AttachmentMaxMB:            true,
 	settings.AttachmentRetain:           true,
 	settings.ImageHistory:               true,
@@ -429,7 +431,7 @@ type valueRule struct {
 }
 
 var valueRules = []valueRule{
-	{[]string{settings.SignupReviewOAuth, settings.ProfileShowSignupUserAgent, settings.TermsEnabled, settings.TermsRequired, settings.PrivacyEnabled, settings.PrivacyRequired}, func(_, value string) error {
+	{[]string{settings.SignupReviewOAuth, settings.ProfileShowSignupUserAgent, settings.TermsEnabled, settings.TermsRequired, settings.PrivacyEnabled, settings.PrivacyRequired, settings.PricingEnabled, settings.PricingPublic}, func(_, value string) error {
 		if value != "true" && value != "false" {
 			return httpx.BadRequestCode("setting_boolean_invalid", "Expected true or false.")
 		}
