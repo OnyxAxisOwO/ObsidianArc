@@ -278,6 +278,8 @@ export const zh: Record<CoreKey, string> = {
   modelInfo: '模型信息',
   modelInfoCopy: '复制全部信息',
   modelListLabel: '模型',
+  modelGroupAll: '全部分组',
+  modelGroupFilter: '按分组筛选',
   apiNameLabel: 'API 名称',
   specContext: '上下文',
   specOutput: '最长输出',

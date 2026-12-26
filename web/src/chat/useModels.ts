@@ -38,6 +38,8 @@ export interface AvailableModel extends ModelCapabilities {
   /** The identifier advertised by the instance’s OpenAI-compatible API. */
   api_name?: string;
   description: string;
+  /** The user groups this model is listed under; the picker filters by them. */
+  group_names?: string[];
   avatar: string;
   usable?: boolean;
   /** Absent for a model using the built-in three. */

@@ -20,7 +20,7 @@ import ModelTile from './ModelTile.vue';
 import { t } from '@/composables/useI18n';
 import { useLatestTimeout } from '@/composables/useLatestTimeout';
 import { IconChevron, IconChevronRight, IconInfo } from '@/icons';
-import { matchesSearch } from '@/lib/search';
+import { filterModels, groupFilterOptions } from './model-groups';
 import {
   currentModel, models, reasoning, selectModel, setReasoning, stopFor, stopsFor,
   type AvailableModel,
@@ -155,6 +155,7 @@ async function morph(to: 'effort' | 'models' | 'info'): Promise<void> {
   view.value = to;
   if (to === 'models' && previous === 'effort') {
     query.value = '';
+    group.value = '';
     highlight.value = Math.max(0, filtered.value.findIndex((entry) => entry.id === currentModel.value?.id));
   }
   await nextTick();
@@ -265,14 +266,32 @@ function onRangeKey(event: KeyboardEvent): void {
 const search = ref<HTMLInputElement | null>(null);
 const list = ref<HTMLElement | null>(null);
 const query = ref('');
+/** The active group chip; empty means every group. */
+const group = ref('');
 /** The row the keyboard is on, by its place in the filtered list. */
 const highlight = ref(0);
 
-const filtered = computed(() => models.value.filter(
-  (entry) => matchesSearch(query.value, entry.display_name, entry.description ?? ''),
-));
+const groupOptions = computed(() => groupFilterOptions(models.value));
+// A chip whose group vanished from the listing must not keep filtering it.
+const activeGroup = computed(() => (groupOptions.value.includes(group.value) ? group.value : ''));
+const filtered = computed(() => filterModels(models.value, query.value, activeGroup.value));
 
-watch(query, () => { highlight.value = 0; });
+// Synchronous so a reset flush completes inside morph() before it assigns the
+// current model's row, which otherwise landed on the first row on reopen.
+watch([query, activeGroup], () => { highlight.value = 0; }, { flush: 'sync' });
+watch(groupOptions, (options) => {
+  if (group.value && !options.includes(group.value)) group.value = '';
+});
+watch(() => filtered.value.length, (length) => {
+  if (highlight.value >= length) highlight.value = Math.max(0, length - 1);
+});
+
+function chooseGroup(name: string): void {
+  group.value = name;
+  // The list's keyboard and Enter handling lives on the search field; leaving
+  // focus on the chip would strand them.
+  search.value?.focus({ preventScroll: true });
+}
 
 // Arrows move through the rows without leaving the search field, the way a
 // command palette does: typing and choosing are one motion, not two.
@@ -454,7 +473,12 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else class="ai-model-pages" :class="{ 'show-info': view === 'info' }">
-          <div class="ai-pop-face ai-model-list-view" :inert="view !== 'models'" :aria-hidden="view !== 'models'">
+          <div
+            class="ai-pop-face ai-model-list-view"
+            :class="{ 'has-groups': groupOptions.length > 0 }"
+            :inert="view !== 'models'"
+            :aria-hidden="view !== 'models'"
+          >
             <div class="ai-pop-search">
               <button type="button" class="ai-pop-back" :aria-label="t('back')" @click="morph('effort')">
                 <IconChevron :size="14" />
@@ -471,6 +495,31 @@ onBeforeUnmount(() => {
                 spellcheck="false"
                 @keydown="onSearchKey"
               >
+            </div>
+
+            <div
+              v-if="groupOptions.length"
+              class="ai-pop-groups"
+              role="group"
+              :aria-label="t('modelGroupFilter')"
+            >
+              <button
+                type="button"
+                class="ai-pop-group-chip"
+                :class="{ on: activeGroup === '' }"
+                :aria-pressed="activeGroup === '' ? 'true' : 'false'"
+                @click="chooseGroup('')"
+              >{{ t('modelGroupAll') }}</button>
+              <button
+                v-for="name in groupOptions"
+                :key="name"
+                type="button"
+                class="ai-pop-group-chip"
+                :class="{ on: activeGroup === name }"
+                :aria-pressed="activeGroup === name ? 'true' : 'false'"
+                :title="name"
+                @click="chooseGroup(name)"
+              >{{ name }}</button>
             </div>
 
             <div v-if="models.length" class="ai-pop-section">

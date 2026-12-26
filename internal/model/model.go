@@ -823,9 +823,9 @@ func (s *Store) ListForUser(ctx context.Context, groupID string, isAdmin bool) (
 			JOIN user_groups g ON g.id = ?
 			LEFT JOIN group_models gm ON gm.group_id = g.id AND gm.model_id = m.id
 			WHERE m.enabled = ? AND p.enabled = ? AND m.hidden = ?
-			  AND (g.allow_all_models = ? OR gm.group_id IS NOT NULL)
+			  AND (g.allow_all_models = ? OR (gm.group_id IS NOT NULL AND gm.access IN (?, ?)))
 			ORDER BY m.sort_order, m.display_name`
-		args = []any{true, AccessUse, groupID, true, true, false, true}
+		args = []any{true, AccessUse, groupID, true, true, false, true, AccessUse, AccessView}
 	}
 
 	rows, err := s.db.Query(ctx, query, args...)
@@ -834,6 +834,88 @@ func (s *Store) ListForUser(ctx context.Context, groupID string, isAdmin bool) (
 	}
 	defer rows.Close()
 	return collect(rows, true, true)
+}
+
+// GroupNamesFor maps each listed model to every user group it belongs to, in
+// the group listing's order (sort_order, then name). Membership follows what
+// ListForUser lists: an allow-all group carries every model, and otherwise a
+// group_models row grants it — 'view' included, because a view-only model is
+// still listed for that group with Usable=false. Two small reads, never one
+// per model.
+func (s *Store) GroupNamesFor(ctx context.Context, q database.Queryer, modelIDs []string) (map[string][]string, error) {
+	if q == nil {
+		q = s.db
+	}
+	out := make(map[string][]string, len(modelIDs))
+	if len(modelIDs) == 0 {
+		return out, nil
+	}
+	listed := make(map[string]bool, len(modelIDs))
+	for _, modelID := range modelIDs {
+		listed[modelID] = true
+	}
+
+	type groupRow struct {
+		id       string
+		name     string
+		allowAll bool
+	}
+	rows, err := q.Query(ctx, `SELECT id, name, allow_all_models FROM user_groups ORDER BY sort_order, name`)
+	if err != nil {
+		return nil, fmt.Errorf("model: group names: %w", err)
+	}
+	var groups []groupRow
+	for rows.Next() {
+		var g groupRow
+		if err := rows.Scan(&g.id, &g.name, &g.allowAll); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("model: group names scan: %w", err)
+		}
+		groups = append(groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("model: group names: %w", err)
+	}
+	rows.Close()
+	if len(groups) == 0 {
+		return out, nil
+	}
+
+	granted := map[string]map[string]bool{}
+	grantRows, err := q.Query(ctx,
+		`SELECT group_id, model_id FROM group_models WHERE access IN (?, ?)`, AccessUse, AccessView)
+	if err != nil {
+		return nil, fmt.Errorf("model: group grants for names: %w", err)
+	}
+	for grantRows.Next() {
+		var groupID, modelID string
+		if err := grantRows.Scan(&groupID, &modelID); err != nil {
+			grantRows.Close()
+			return nil, fmt.Errorf("model: group grants for names scan: %w", err)
+		}
+		if !listed[modelID] {
+			continue
+		}
+		if granted[groupID] == nil {
+			granted[groupID] = map[string]bool{}
+		}
+		granted[groupID][modelID] = true
+	}
+	if err := grantRows.Err(); err != nil {
+		grantRows.Close()
+		return nil, fmt.Errorf("model: group grants for names: %w", err)
+	}
+	grantRows.Close()
+
+	for _, g := range groups {
+		for _, modelID := range modelIDs {
+			if g.allowAll || granted[g.id][modelID] {
+				out[modelID] = append(out[modelID], g.name)
+			}
+		}
+	}
+	return out, nil
 }
 
 // FindAPIModel resolves one API-facing model name without materialising full
