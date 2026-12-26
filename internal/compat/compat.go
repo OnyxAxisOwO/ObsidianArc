@@ -146,6 +146,10 @@ func (h *Handlers) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/images/generations", h.serve(h.imagesGenerations))
 	mux.HandleFunc("POST /v1/images/edits", h.serve(h.imagesGenerations))
 
+	// Audio, OpenAI shape: speech synthesis and audio transcription.
+	mux.HandleFunc("POST /v1/audio/speech", h.serve(h.speech))
+	mux.HandleFunc("POST /v1/audio/transcriptions", h.serve(h.transcriptions))
+
 	// Anything else under /v1 is a client pointed at an endpoint this server
 	// does not implement, and should read as that rather than as the SPA.
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {

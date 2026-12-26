@@ -68,6 +68,12 @@ type stubUpstream struct {
 	// The same request undecoded, for the one upstream call that is not
 	// JSON: an image edit goes out as multipart.
 	sentRaw string
+	// What the request line and headers carried, for endpoints whose shape
+	// is part of the contract (audio content type, provider Authorization).
+	sentPath    string
+	sentHeaders http.Header
+	// Content-Type of a successful answer; empty means application/json.
+	contentType string
 }
 
 func newStubUpstream(t *testing.T) *stubUpstream {
@@ -81,7 +87,9 @@ func newStubUpstream(t *testing.T) *stubUpstream {
 		stub.mu.Lock()
 		stub.sent = decoded
 		stub.sentRaw = string(raw)
-		body, frames, status := stub.body, append([]string(nil), stub.frames...), stub.status
+		stub.sentPath = r.URL.Path
+		stub.sentHeaders = r.Header.Clone()
+		body, frames, status, contentType := stub.body, append([]string(nil), stub.frames...), stub.status, stub.contentType
 		stub.mu.Unlock()
 
 		if status >= 400 {
@@ -91,7 +99,10 @@ func newStubUpstream(t *testing.T) *stubUpstream {
 			return
 		}
 		if len(frames) == 0 {
-			w.Header().Set("Content-Type", "application/json")
+			if contentType == "" {
+				contentType = "application/json"
+			}
+			w.Header().Set("Content-Type", contentType)
 			_, _ = io.WriteString(w, body)
 			return
 		}
@@ -112,7 +123,15 @@ func newStubUpstream(t *testing.T) *stubUpstream {
 func (s *stubUpstream) reply(body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.body, s.frames, s.status = body, nil, 200
+	s.body, s.frames, s.status, s.contentType = body, nil, 200, "application/json"
+}
+
+// replyWithType answers 200 with an explicit content type, for binary or
+// plain-text answers the JSON helper would mislabel.
+func (s *stubUpstream) replyWithType(contentType, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.body, s.frames, s.status, s.contentType = body, nil, 200, contentType
 }
 
 func (s *stubUpstream) stream(frames ...string) {
@@ -124,7 +143,7 @@ func (s *stubUpstream) stream(frames ...string) {
 func (s *stubUpstream) fail(status int, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.status, s.body, s.frames = status, body, nil
+	s.status, s.body, s.frames, s.contentType = status, body, nil, "application/json"
 }
 
 func (s *stubUpstream) receivedRaw() string {
@@ -137,6 +156,18 @@ func (s *stubUpstream) received() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sent
+}
+
+func (s *stubUpstream) receivedPath() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sentPath
+}
+
+func (s *stubUpstream) receivedHeaders() http.Header {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sentHeaders
 }
 
 func newFixture(t *testing.T) *fixture {
