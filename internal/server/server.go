@@ -455,6 +455,8 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 	authHandlers := auth.NewHandlers(authService, users, groups, preferences, settingsService, proxyTrust)
 	authHandlers.Routes(mux)
 	modelHandlers := model.NewHandlers(models)
+	modelHandlers.Settings = settingsService
+	modelHandlers.Groups = groups
 	// What readers are told about liveness, decided here because it is the
 	// operator's policy and neither the model package nor the health one has
 	// any business reading settings.
