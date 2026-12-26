@@ -954,6 +954,8 @@ func Describe(err error) (code, message string) {
 		return "provider_rate_limited", message
 	case adapter.ErrorImagesUnsupported:
 		return "images_unsupported", message
+	case adapter.ErrorAudioUnsupported:
+		return "audio_unsupported", message
 	case adapter.ErrorRefusal:
 		return "refusal", message
 	case adapter.ErrorNetwork:

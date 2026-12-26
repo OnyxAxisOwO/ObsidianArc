@@ -225,6 +225,33 @@ func imagesAction(base, action string) string {
 	return trimmed + "/images/" + action
 }
 
+func speechEndpoint(base string) string { return audioAction(base, "speech") }
+
+func transcriptionsEndpoint(base string) string { return audioAction(base, "transcriptions") }
+
+// audioAction resolves the sibling endpoint for a base URL, including one
+// that already names the other audio action, the same way imagesAction does
+// for images.
+func audioAction(base, action string) string {
+	trimmed := strings.TrimRight(base, "/")
+	if strings.HasSuffix(trimmed, "/chat/completions") {
+		trimmed = strings.TrimSuffix(trimmed, "/chat/completions")
+	}
+	if strings.HasSuffix(trimmed, "/audio/speech") {
+		return strings.TrimSuffix(trimmed, "speech") + action
+	}
+	if strings.HasSuffix(trimmed, "/audio/transcriptions") {
+		return strings.TrimSuffix(trimmed, "transcriptions") + action
+	}
+	if strings.HasSuffix(trimmed, "/v1") {
+		return trimmed + "/audio/" + action
+	}
+	if !hasVersionSegment(trimmed) {
+		return trimmed + "/v1/audio/" + action
+	}
+	return trimmed + "/audio/" + action
+}
+
 // hasVersionSegment reports whether the path of base has a segment that names
 // an API version, such as v1 or v4, wherever it sits in the path. Checked on
 // the parsed path rather than the whole string, so a version in the host

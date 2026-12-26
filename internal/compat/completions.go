@@ -1327,6 +1327,9 @@ func translateUpstream(err error) apiError {
 	case "images_unsupported":
 		status, kind = http.StatusBadRequest, "invalid_request_error"
 		message = "This model does not accept images."
+	case "audio_unsupported":
+		status, kind = http.StatusBadRequest, "invalid_request_error"
+		message = "This model does not accept audio."
 	case "internal":
 		status = http.StatusInternalServerError
 	}

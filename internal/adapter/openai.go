@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -1077,6 +1078,102 @@ func (openAIAdapter) GenerateImage(ctx context.Context, client *http.Client, p P
 }
 
 // imageEditForm encodes an edit request the way that endpoint takes it:
+
+// Speech sends a text-to-speech request as JSON. The caller's fields are
+// forwarded as sent, with only the model replaced by the operator's upstream
+// identifier; the audio answer stays streamed through AudioResponse.Body.
+func (openAIAdapter) Speech(ctx context.Context, client *http.Client, p Provider, req SpeechRequest) (*AudioResponse, error) {
+	endpoint := speechEndpoint(p.BaseURL)
+	body := make(map[string]any, len(req.Fields)+1)
+	for key, raw := range req.Fields {
+		if key == "model" {
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, &Error{Kind: ErrorInvalidRequest, Message: "Could not encode the request.", cause: err}
+		}
+		body[key] = value
+	}
+	body["model"] = req.Model
+	response, err := postJSON(ctx, client, p, endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	return audioResponse(p, endpoint, response)
+}
+
+// Transcribe forwards a multipart transcription form, keeping the caller's
+// file bytes, filename, part type and extra fields while replacing the model.
+func (openAIAdapter) Transcribe(ctx context.Context, client *http.Client, p Provider, req TranscriptionRequest) (*AudioResponse, error) {
+	endpoint := transcriptionsEndpoint(p.BaseURL)
+	contentType, encoded, err := transcriptionForm(req)
+	if err != nil {
+		return nil, err
+	}
+	response, err := post(ctx, client, p, endpoint, contentType, encoded)
+	if err != nil {
+		return nil, err
+	}
+	return audioResponse(p, endpoint, response)
+}
+
+func audioResponse(p Provider, endpoint string, response *http.Response) (*AudioResponse, error) {
+	if response.StatusCode >= 400 {
+		defer response.Body.Close()
+		return nil, classifyHTTP(p, endpoint, response.StatusCode,
+			response.Header.Get("Retry-After"), readErrorBody(response), false)
+	}
+	return &AudioResponse{ContentType: response.Header.Get("Content-Type"), Body: response.Body}, nil
+}
+
+func transcriptionForm(req TranscriptionRequest) (string, []byte, error) {
+	var buffer bytes.Buffer
+	form := multipart.NewWriter(&buffer)
+	encodeErr := func(err error) (string, []byte, error) {
+		return "", nil, &Error{Kind: ErrorInvalidRequest, Message: "Could not encode the request.", cause: err}
+	}
+	if err := form.WriteField("model", req.Model); err != nil {
+		return encodeErr(err)
+	}
+	for _, field := range req.Fields {
+		if field.Name == "" || field.Name == "model" || field.Name == "file" {
+			continue
+		}
+		if err := form.WriteField(field.Name, field.Value); err != nil {
+			return encodeErr(err)
+		}
+	}
+	fieldName := req.File.FieldName
+	if fieldName == "" {
+		fieldName = "file"
+	}
+	disposition := mime.FormatMediaType("form-data", map[string]string{
+		"name": fieldName, "filename": req.File.Filename,
+	})
+	if disposition == "" {
+		return encodeErr(fmt.Errorf("invalid filename for multipart part"))
+	}
+	headers := make(textproto.MIMEHeader)
+	headers.Set("Content-Disposition", disposition)
+	contentType := req.File.ContentType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	headers.Set("Content-Type", contentType)
+	part, err := form.CreatePart(headers)
+	if err != nil {
+		return encodeErr(err)
+	}
+	if _, err := part.Write(req.File.Data); err != nil {
+		return encodeErr(err)
+	}
+	if err := form.Close(); err != nil {
+		return encodeErr(err)
+	}
+	return form.FormDataContentType(), buffer.Bytes(), nil
+}
+
 // multipart, with the pictures as file parts.
 //
 // Deliberately without `response_format`: the current image models reject the

@@ -22,6 +22,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -446,10 +447,57 @@ type ImageResult struct {
 	Data    []GeneratedImage `json:"data"`
 }
 
+// SpeechRequest is one text-to-speech call. Fields carries the request body
+// as the caller sent it so provider parameters this build does not name still
+// reach the endpoint; Model always replaces any model field in Fields.
+type SpeechRequest struct {
+	Model  string
+	Fields map[string]json.RawMessage
+}
+
+// TranscriptionField is one non-file part of a transcription form.
+type TranscriptionField struct {
+	Name  string
+	Value string
+}
+
+// TranscriptionFile is the audio upload of a transcription request. FieldName
+// is the form part's name, normally "file"; an empty value means that.
+type TranscriptionFile struct {
+	FieldName   string
+	Filename    string
+	ContentType string
+	Data        []byte
+}
+
+// TranscriptionRequest is one speech-to-text call, forwarded as multipart.
+type TranscriptionRequest struct {
+	Model  string
+	Fields []TranscriptionField
+	File   TranscriptionFile
+}
+
+// AudioResponse is an upstream audio answer still attached to the provider's
+// response body, so a large clip can be streamed to the caller rather than
+// held in memory here. The caller closes Body.
+type AudioResponse struct {
+	ContentType string
+	Body        io.ReadCloser
+}
+
 type Adapter interface {
 	Chat(ctx context.Context, client *http.Client, p Provider, req ChatRequest, sink Sink) (Result, error)
 	ListModels(ctx context.Context, client *http.Client, p Provider) ([]RemoteModel, error)
 	GenerateImage(ctx context.Context, client *http.Client, p Provider, req ImageRequest) (ImageResult, error)
+}
+
+// AudioAdapter is the optional half of an adapter that can reach the
+// OpenAI-compatible audio endpoints. It is separate from Adapter so an
+// adapter for a protocol without audio, or a test double implementing the
+// chat interface, needs no stub methods to keep compiling.
+type AudioAdapter interface {
+	Speech(ctx context.Context, client *http.Client, p Provider, req SpeechRequest) (*AudioResponse, error)
+	Transcribe(ctx context.Context, client *http.Client, p Provider, req TranscriptionRequest) (*AudioResponse, error)
 }
 
 // Registry holds the adapters and the one HTTP client they share.
@@ -588,6 +636,38 @@ func (r *Registry) GenerateImage(ctx context.Context, p Provider, req ImageReque
 		return ImageResult{}, &Error{Kind: ErrorInvalidRequest, Message: "Unknown provider type " + string(p.Kind) + "."}
 	}
 	return adapter.GenerateImage(ctx, r.client, p, req)
+}
+
+// Speech sends one text-to-speech request. A provider protocol with no audio
+// endpoint refuses here before any connection is made.
+func (r *Registry) Speech(ctx context.Context, p Provider, req SpeechRequest) (*AudioResponse, error) {
+	audio, err := r.audioAdapter(p.Kind)
+	if err != nil {
+		return nil, err
+	}
+	return audio.Speech(ctx, r.client, p, req)
+}
+
+// Transcribe sends one speech-to-text request, refused as Speech refuses it
+// when the provider kind has no audio support.
+func (r *Registry) Transcribe(ctx context.Context, p Provider, req TranscriptionRequest) (*AudioResponse, error) {
+	audio, err := r.audioAdapter(p.Kind)
+	if err != nil {
+		return nil, err
+	}
+	return audio.Transcribe(ctx, r.client, p, req)
+}
+
+func (r *Registry) audioAdapter(kind Kind) (AudioAdapter, error) {
+	adapter, ok := r.adapters[kind]
+	if !ok {
+		return nil, &Error{Kind: ErrorInvalidRequest, Message: "Unknown provider type " + string(kind) + "."}
+	}
+	audio, ok := adapter.(AudioAdapter)
+	if !ok {
+		return nil, &Error{Kind: ErrorAudioUnsupported, Message: "This provider does not support audio."}
+	}
+	return audio, nil
 }
 
 func (r *Registry) Kinds() []Kind { return []Kind{KindOpenAI, KindAnthropic} }

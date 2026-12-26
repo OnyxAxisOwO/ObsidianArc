@@ -25,6 +25,8 @@ const (
 	ErrorInvalidRequest ErrorKind = "invalid_request"
 	// The model or endpoint would not take an attached image.
 	ErrorImagesUnsupported ErrorKind = "images_unsupported"
+	// The provider protocol has no audio endpoint at all.
+	ErrorAudioUnsupported ErrorKind = "audio_unsupported"
 	// The model declined to answer.
 	ErrorRefusal ErrorKind = "refusal"
 	// The provider failed on its own side.
@@ -67,6 +69,8 @@ func (e *Error) PublicMessage() string {
 		return "The provider is rate limiting this server. Try again shortly."
 	case ErrorImagesUnsupported:
 		return "This model does not accept images."
+	case ErrorAudioUnsupported:
+		return "This model does not accept audio."
 	case ErrorRefusal:
 		return "The model declined to answer this request."
 	case ErrorNetwork:
