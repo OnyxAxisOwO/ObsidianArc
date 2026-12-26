@@ -228,7 +228,7 @@ a handful of `ref`s in `stores/session.ts` and `chat/useChat.ts`.
 | Idle resident memory (SQLite, no traffic) | < 30 MB | ~16 MB |
 | Cold start to serving | < 100 ms | 28 ms |
 | Binary (SQLite + embedded SPA) | < 30 MB | 28.59 MB (24.89 MB using `-tags nosqlite`, Linux amd64, Go 1.27.4), including 0.43 MB of precompressed frontend assets and 0.41 MB of embedded zone data. |
-| Frontend, on the wire | < 135 kB | 174.52 kB with brotli (153.91 JS + 20.61 CSS), 207.24 kB with gzip. The enforced gzip budget is 210 kB. |
+| Frontend, on the wire | < 135 kB | 174.77 kB with brotli (154.16 JS + 20.61 CSS), 207.45 kB with gzip. The enforced gzip budget is 210 kB. |
 | Background goroutines at idle | 3 | 3 (request log, janitor, backup scheduler) |
 | Under load, 200 streamed turns at 20 concurrent | — | ~54 MB peak, 11 OS threads |
 
@@ -246,6 +246,8 @@ budget, which is now 210 kB because 209.16 does not fit in 209. Chinese adds
 The backoffice adds 180.81 kB JS + 15.86 kB CSS gzip. Linux amd64, Go 1.27.3,
 `-trimpath -ldflags="-s -w"`: 28,340,384 bytes (24,637,600 with `-tags nosqlite`);
 the brotli copies total 421,422 bytes. There are still 21 core assets.
+
+Remeasured on 2026-12-26 after adding the model square (/pricing): the build has 24 core assets, PricingView adds 2.91 kB JS + 1.18 kB CSS gzip fetched only for that page, the Chinese dictionary is 21.73 kB gzip, the backoffice Chinese 40.53 kB gzip, and the backoffice 186.48 kB JS + 16.11 kB CSS gzip. First paint is 207.45 kB gzip and 174.77 kB brotli (154.16 JS + 20.61 CSS), within the unchanged 210 kB budget.
 
 Remeasured on 2026-11-08 after adding optional API request-body recording: 28,324,000 bytes Linux amd64 (24,625,312 without SQLite), first paint 207.96 kB gzip / 174.88 kB brotli. Recording is off by default, capped at 256 KiB per request and loaded separately from log listings.
 

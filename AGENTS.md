@@ -449,8 +449,8 @@ They drifted to nearly double once because nobody re-ran the build.
 
 Current: 28.59 MB binary (this repository ships no plugin; 2.8 MB of it is
 the plugin runtime, 0.43 MB the brotli copies of the frontend the
-build writes for the server to send, and 0.41 MB the embedded zone database); to open the chat, 174.52 kB on the wire
-to a browser that takes brotli and 207.24 kB to one that takes only gzip, which
+build writes for the server to send, and 0.41 MB the embedded zone database); to open the chat, 174.77 kB on the wire
+to a browser that takes brotli and 207.45 kB to one that takes only gzip, which
 is the figure the budget holds (the build's own gzip column is not quoted:
 Node's zlib gives a few hundred bytes more or less on another CPU),
 against a target of 135. The target used to be 80 and
@@ -490,13 +490,16 @@ toast, raised it from 208 kB to 210 kB on 2026-11-14: all three sit on the
 first screen, the server's gzip then measured 209.16 kB, and `test/bundle.test.ts`
 records why.
 
-`test/bundle.test.ts` asserts the build produces exactly twenty-two files (the
-entry's, the backoffice's, the terminal's, the front page's and the landing
-page's script and stylesheet, the Chinese dictionary and the backoffice's
-Chinese, the maths renderer, the vendors' model marks, and the account
-menu's, folder list's and model details' script and stylesheet, the image lab script the image lab script and the provider sign-up completion script), plus one per directory under `web/src/plugins/` — each plugin's own chunk. Route-level
+`test/bundle.test.ts` asserts the build produces exactly twenty-four files (the
+entry's, the backoffice's, the terminal's, the front page's, the landing page's
+and the model square's script and stylesheet, the Chinese dictionary and the
+backoffice's Chinese, the maths renderer, the vendors' model marks, and the
+account menu's, folder list's and model details' script and stylesheet, the
+image lab script and the provider sign-up completion script), plus one per
+directory under `web/src/plugins/` — each plugin's own chunk. Route-level
 lazy loading produces a dozen and is switched off for everything but the
-backoffice, the terminal, the image lab, the front page and provider sign-up completion; if that count changes, it should be because
+backoffice, the terminal, the image lab, the front page, the model square and
+provider sign-up completion; if that count changes, it should be because
 somebody decided it should.
 
 Responses are compressed by `httpx.Compress`, on an allowlist of content
