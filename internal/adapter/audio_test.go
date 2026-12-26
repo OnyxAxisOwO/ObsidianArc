@@ -287,3 +287,19 @@ func TestAudioEndpointsRefuseAnthropicWithoutCallingUpstream(t *testing.T) {
 		t.Errorf("anthropic provider called upstream %d times, want 0", calls)
 	}
 }
+
+func TestAudioNon2xxIncludingRedirectIsRefused(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://elsewhere.example/v1/audio/speech", http.StatusFound)
+	}))
+	defer server.Close()
+
+	reg := testRegistry()
+	_, err := reg.Speech(context.Background(), Provider{
+		Kind: KindOpenAI, BaseURL: server.URL, APIKey: "sk-provider",
+	}, SpeechRequest{Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)}})
+	var upstream *Error
+	if !errors.As(err, &upstream) {
+		t.Fatalf("302 err = %v, want a classified refusal rather than an audio response", err)
+	}
+}

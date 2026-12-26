@@ -3,6 +3,7 @@ package compat
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -515,5 +516,31 @@ func TestTranscriptionsRequestOverrideWinsButModelAndFileStay(t *testing.T) {
 	}
 	if files := form.File["file"]; len(files) != 1 || files[0].Filename != "clip.wav" {
 		t.Errorf("file part = %v, want the caller's file kept", form.File["file"])
+	}
+}
+
+func TestModelsListingStillIncludesAudioModels(t *testing.T) {
+	fix := newFixture(t)
+	tts := audioModel(t, fix, "tts-upstream", true, false)
+	asr := audioModel(t, fix, "whisper-upstream", false, true)
+
+	w := fix.do(t, http.MethodGet, "/v1/models", fix.token, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, entry := range payload.Data {
+		seen[entry.ID] = true
+	}
+	if !seen[tts.ModelID] || !seen[asr.ModelID] {
+		t.Errorf("/v1/models listed %v, want both audio models %q and %q", payload.Data, tts.ModelID, asr.ModelID)
 	}
 }

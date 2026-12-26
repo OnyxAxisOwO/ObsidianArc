@@ -156,6 +156,17 @@ func TestAudioCapabilitiesThroughAdminModelAPI(t *testing.T) {
 	}
 	check("create", decode[map[string]any](t, created))
 
+	public := decode[map[string]any](t, in.do(http.MethodGet, "/api/models", nil, admin))
+	for _, raw := range public["models"].([]any) {
+		record := raw.(map[string]any)
+		if record["id"] == modelID {
+			if record["supports_tts"] != true || record["supports_asr"] != true {
+				t.Errorf("/api/models: supports_tts=%v supports_asr=%v, want both true",
+					record["supports_tts"], record["supports_asr"])
+			}
+		}
+	}
+
 	listed := decode[map[string]any](t, in.do(http.MethodGet, "/api/admin/models", nil, admin))
 	for _, raw := range listed["models"].([]any) {
 		record := raw.(map[string]any)

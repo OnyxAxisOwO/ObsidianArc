@@ -1119,7 +1119,7 @@ func (openAIAdapter) Transcribe(ctx context.Context, client *http.Client, p Prov
 }
 
 func audioResponse(p Provider, endpoint string, response *http.Response) (*AudioResponse, error) {
-	if response.StatusCode >= 400 {
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		defer response.Body.Close()
 		return nil, classifyHTTP(p, endpoint, response.StatusCode,
 			response.Header.Get("Retry-After"), readErrorBody(response), false)
