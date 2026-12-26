@@ -283,6 +283,8 @@ const en = {
   modelInfo: 'Model information',
   modelInfoCopy: 'Copy all information',
   modelListLabel: 'Models',
+  modelGroupAll: 'All groups',
+  modelGroupFilter: 'Filter by group',
   apiNameLabel: 'API name',
   specContext: 'Context',
   specOutput: 'Max output',

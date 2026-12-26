@@ -2166,7 +2166,14 @@
 
 .ai-model-pages.show-info { transform: translateX(-100%); }
 .ai-model-pages > * { flex: 0 0 100%; min-width: 0; box-sizing: border-box; }
-.ai-model-list-view { height: 100%; }
+.ai-model-list-view {
+  height: 100%;
+  /* Chips sit above the list; when they are absent this stays zero so the
+     list keeps exactly the room it had. */
+  --ai-pop-groups-row: 0px;
+}
+
+.ai-model-list-view.has-groups { --ai-pop-groups-row: 32px; }
 
 .ai-pop-face {
   /* Align the list count with the model rows' right edge. */
@@ -2324,6 +2331,38 @@
   color: var(--ai-text-secondary);
 }
 
+/* Group chips for instances whose models span several groups. A fill marks
+   the active one, matching the pills elsewhere in the chat. */
+.ai-pop-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 0 3px;
+}
+
+.ai-pop-group-chip {
+  padding: 3px 9px;
+  border: none;
+  border-radius: 999px;
+  background: var(--ai-surface-container-high);
+  color: var(--ai-text-secondary);
+  font: inherit;
+  font-size: 10.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.13s ease, color 0.13s ease;
+}
+
+.ai-pop-group-chip:hover {
+  background: var(--ai-state-hover);
+  color: var(--ai-text);
+}
+
+.ai-pop-group-chip.on {
+  background: var(--ai-primary);
+  color: var(--ai-primary-text);
+}
+
 .ai-pop-effort-head {
   display: flex;
   align-items: baseline;
@@ -2425,7 +2464,7 @@
   /* Bounded by the room above the chip, which ModelControl measures as it
      opens, less the search and header: removing the old sheet must leave
      that room available to the list. */
-  max-height: clamp(84px, var(--ai-pop-room, 600px) - 82px, 264px);
+  max-height: clamp(84px, var(--ai-pop-room, 600px) - 82px - var(--ai-pop-groups-row), 264px);
   overflow-y: auto;
 }
 
@@ -2461,6 +2500,7 @@
    outline; this is the ring an .oa-menu-item draws, the menu they sit beside. */
 .ai-pop-model:focus-visible,
 .ai-pop-back:focus-visible,
+.ai-pop-group-chip:focus-visible,
 .ai-pop-model-pick:focus-visible,
 .ai-pop-model-info:focus-visible {
   outline: none;
