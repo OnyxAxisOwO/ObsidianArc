@@ -74,6 +74,10 @@ type Public struct {
 	Unstable bool `json:"unstable,omitempty"`
 	// Pricing metadata exposed to users when per-million pricing is configured.
 	Pricing *Pricing `json:"pricing,omitempty"`
+	// The user groups this model belongs to, in the group listing's order.
+	// Names are already shown to a reader on /api/auth/me; the picker filters
+	// by them, and no provider detail is carried here.
+	GroupNames []string `json:"group_names,omitempty"`
 }
 
 // PublicTier is a tier without its budget: how much thinking a name buys is
@@ -83,7 +87,7 @@ type PublicTier struct {
 	Name string `json:"name"`
 }
 
-func toPublic(record Model, live Liveness, claims int) Public {
+func toPublic(record Model, live Liveness, claims int, groupNames []string) Public {
 	out := Public{
 		ID:           record.ID,
 		APIName:      APIRef(record.ID, record.ModelID, record.APIName, claims),
@@ -94,6 +98,7 @@ func toPublic(record Model, live Liveness, claims int) Public {
 		Capabilities: record.Capabilities,
 		Uptime:       live.Uptime,
 		Unstable:     live.Unstable,
+		GroupNames:   groupNames,
 	}
 	for _, tier := range record.ReasoningTiers {
 		out.ReasoningTiers = append(out.ReasoningTiers, PublicTier{ID: tier.ID, Name: tier.Name})
@@ -123,14 +128,22 @@ func (h *Handlers) list(w http.ResponseWriter, r *http.Request) error {
 	// View-only rows do not claim a name in /v1/models, so they must not
 	// qualify a usable model's name in the picker either.
 	claims := make(map[string]int, len(records))
+	ids := make([]string, len(records))
 	for _, record := range records {
 		if record.Usable {
 			claims[PublicName(record.APIName, record.ModelID)]++
 		}
 	}
+	for i, record := range records {
+		ids[i] = record.ID
+	}
+	groupNames, err := h.models.GroupNamesFor(r.Context(), nil, ids)
+	if err != nil {
+		return httpx.Internal(err)
+	}
 	models := make([]Public, 0, len(records))
 	for _, record := range records {
-		models = append(models, toPublic(record, live[record.ID], claims[PublicName(record.APIName, record.ModelID)]))
+		models = append(models, toPublic(record, live[record.ID], claims[PublicName(record.APIName, record.ModelID)], groupNames[record.ID]))
 	}
 	return httpx.WriteJSON(w, http.StatusOK, map[string]any{"models": models})
 }

@@ -219,7 +219,7 @@ func TestPricingStoreRoundTripAndDefaults(t *testing.T) {
 	if reloaded.PricingMode != PricingPerMillion || !reloaded.EnablePromptCache || reloaded.PricingTierMode != TierModeProgressive || len(reloaded.PricingTiers) != 2 {
 		t.Fatalf("reloaded updated model = %+v", reloaded)
 	}
-	pub := toPublic(reloaded, Liveness{}, 1)
+	pub := toPublic(reloaded, Liveness{}, 1, nil)
 	if pub.Pricing == nil || pub.Pricing.InputPricePerM != 3.0 || len(pub.Pricing.PricingTiers) != 2 {
 		t.Fatalf("public pricing = %+v", pub.Pricing)
 	}

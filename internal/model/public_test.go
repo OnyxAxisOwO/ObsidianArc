@@ -36,7 +36,7 @@ func TestPublicModelDoesNotNameTheUpstream(t *testing.T) {
 		},
 	}
 
-	encoded, err := json.Marshal(toPublic(record, Liveness{}, 1))
+	encoded, err := json.Marshal(toPublic(record, Liveness{}, 1, nil))
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestPublicModelDoesNotNameTheUpstream(t *testing.T) {
 func TestLivenessIsAbsentUnlessTheOperatorPublishedIt(t *testing.T) {
 	record := Model{ID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", DisplayName: "One"}
 
-	quiet, err := json.Marshal(toPublic(record, Liveness{}, 1))
+	quiet, err := json.Marshal(toPublic(record, Liveness{}, 1, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestLivenessIsAbsentUnlessTheOperatorPublishedIt(t *testing.T) {
 
 	// A warning without a number, which is the more common thing to want:
 	// readers are told the model is shaky, not how shaky.
-	warned, err := json.Marshal(toPublic(record, Liveness{Unstable: true}, 1))
+	warned, err := json.Marshal(toPublic(record, Liveness{Unstable: true}, 1, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestLivenessIsAbsentUnlessTheOperatorPublishedIt(t *testing.T) {
 	}
 
 	share := 0.973
-	published, err := json.Marshal(toPublic(record, Liveness{Uptime: &share}, 1))
+	published, err := json.Marshal(toPublic(record, Liveness{Uptime: &share}, 1, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
