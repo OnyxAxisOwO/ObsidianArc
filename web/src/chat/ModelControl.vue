@@ -276,7 +276,12 @@ const groupOptions = computed(() => groupFilterOptions(models.value));
 const activeGroup = computed(() => (groupOptions.value.includes(group.value) ? group.value : ''));
 const filtered = computed(() => filterModels(models.value, query.value, activeGroup.value));
 
-watch([query, activeGroup], () => { highlight.value = 0; });
+// Synchronous so a reset flush completes inside morph() before it assigns the
+// current model's row, which otherwise landed on the first row on reopen.
+watch([query, activeGroup], () => { highlight.value = 0; }, { flush: 'sync' });
+watch(groupOptions, (options) => {
+  if (group.value && !options.includes(group.value)) group.value = '';
+});
 watch(() => filtered.value.length, (length) => {
   if (highlight.value >= length) highlight.value = Math.max(0, length - 1);
 });
@@ -512,6 +517,7 @@ onBeforeUnmount(() => {
                 class="ai-pop-group-chip"
                 :class="{ on: activeGroup === name }"
                 :aria-pressed="activeGroup === name ? 'true' : 'false'"
+                :title="name"
                 @click="chooseGroup(name)"
               >{{ name }}</button>
             </div>

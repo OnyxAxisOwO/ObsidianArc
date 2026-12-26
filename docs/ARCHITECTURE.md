@@ -227,8 +227,8 @@ a handful of `ref`s in `stores/session.ts` and `chat/useChat.ts`.
 | --- | --- | --- |
 | Idle resident memory (SQLite, no traffic) | < 30 MB | ~16 MB |
 | Cold start to serving | < 100 ms | 28 ms |
-| Binary (SQLite + embedded SPA) | < 30 MB | 28.59 MB (24.89 MB using `-tags nosqlite`, Linux amd64, Go 1.27.4), including 0.43 MB of precompressed frontend assets and 0.41 MB of embedded zone data. |
-| Frontend, on the wire | < 135 kB | 175.26 kB with brotli (154.59 JS + 20.67 CSS), 207.64 kB with gzip. The enforced gzip budget is 210 kB. |
+| Binary (SQLite + embedded SPA) | < 30 MB | 28.59 MB (24.89 MB using `-tags nosqlite`, Linux amd64, Go 1.27.4), including 0.44 MB of precompressed frontend assets and 0.41 MB of embedded zone data. |
+| Frontend, on the wire | < 135 kB | 175.21 kB with brotli (154.50 JS + 20.71 CSS), 207.71 kB with gzip. The enforced gzip budget is 210 kB. |
 | Background goroutines at idle | 3 | 3 (request log, janitor, backup scheduler) |
 | Under load, 200 streamed turns at 20 concurrent | — | ~54 MB peak, 11 OS threads |
 

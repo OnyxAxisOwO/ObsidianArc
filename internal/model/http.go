@@ -75,8 +75,8 @@ type Public struct {
 	// Pricing metadata exposed to users when per-million pricing is configured.
 	Pricing *Pricing `json:"pricing,omitempty"`
 	// The user groups this model belongs to, in the group listing's order.
-	// Names are already shown to a reader on /api/auth/me; the picker filters
-	// by them, and no provider detail is carried here.
+	// Group names are operator-defined labels visible to any signed-in reader
+	// for models in their listing; no provider detail is carried here.
 	GroupNames []string `json:"group_names,omitempty"`
 }
 

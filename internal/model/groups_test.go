@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -255,5 +256,87 @@ func TestPublicModelListingTagsGroupsForAdministrators(t *testing.T) {
 		if _, ok := g.byID[g.models[key].ID]; ok {
 			t.Errorf("model %s appeared in the admin picker listing", key)
 		}
+	}
+}
+
+// A legacy or hand-written row whose access is neither use nor view must not
+// make a model visible as view-only, and must not tag a group that would not
+// list it. An allow-all group still lists it and carries its tag.
+func TestNoneAccessRowIsNotListedOrTagged(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	upstream := f.provider(t, "Example")
+	restricted, err := f.groups.Create(ctx, nil, group.CreateInput{Name: "restricted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, err := f.groups.Create(ctx, nil, group.CreateInput{Name: "open", AllowAllModels: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noGrants := []ModelGroupGrant{}
+	record, err := f.models.Create(ctx, CreateInput{
+		ProviderID:   upstream.ID,
+		ModelID:      "none-row-model",
+		DisplayName:  "None Row Model",
+		Enabled:      true,
+		GroupGrants:  &noGrants,
+		Capabilities: Capabilities{SupportsStreaming: true, SupportsSystemPrompt: true},
+		Weights:      Weights{InputToken: 1, OutputToken: 1, ReasoningToken: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, groupID := range []string{restricted.ID, open.ID} {
+		if _, err := f.db.Exec(ctx,
+			`INSERT INTO group_models (group_id, model_id, access) VALUES (?, ?, ?)`,
+			groupID, record.ID, "none"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	listed, err := f.models.ListForUser(ctx, restricted.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 0 {
+		t.Errorf("access=none row listed %d models, want 0: %+v", len(listed), listed)
+	}
+	if _, err := f.models.Authorize(ctx, restricted.ID, record.ID, false); !errors.Is(err, ErrNotPermitted) {
+		t.Errorf("access=none row authorize = %v, want ErrNotPermitted", err)
+	}
+
+	openListed, err := f.models.ListForUser(ctx, open.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(openListed) != 1 || openListed[0].ID != record.ID || !openListed[0].Usable {
+		t.Errorf("allow-all group listing = %+v, want the model usable", openListed)
+	}
+
+	mux := http.NewServeMux()
+	NewHandlers(f.models).Routes(mux)
+	get := func(account user.User) listedResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/models", nil)
+		req = req.WithContext(auth.WithUser(req.Context(), account))
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, req)
+		if res.Code != http.StatusOK {
+			t.Fatalf("list: %d %s", res.Code, res.Body.String())
+		}
+		var body listedResponse
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	if body := get(user.User{GroupID: restricted.ID, Role: user.RoleUser}); len(body.Models) != 0 {
+		t.Errorf("access=none row appeared in /api/models: %+v", body.Models)
+	}
+	admin := get(user.User{GroupID: restricted.ID, Role: user.RoleSuperAdmin})
+	if len(admin.Models) != 1 || !slices.Equal(admin.Models[0].GroupNames, []string{"open"}) {
+		t.Errorf("admin listing = %+v, want only the allow-all group tagged", admin.Models)
 	}
 }

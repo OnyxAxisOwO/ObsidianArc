@@ -2335,20 +2335,28 @@
    the active one, matching the pills elsewhere in the chat. */
 .ai-pop-groups {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 5px;
-  padding: 0 3px;
+  padding: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  @include hidden-scrollbar;
 }
 
 .ai-pop-group-chip {
-  padding: 3px 9px;
+  flex: 0 0 auto;
+  max-width: 100%;
+  padding: 2px 9px;
   border: none;
   border-radius: 999px;
   background: var(--ai-surface-container-high);
   color: var(--ai-text-secondary);
   font: inherit;
   font-size: 10.5px;
+  line-height: 14px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
   transition: background 0.13s ease, color 0.13s ease;
 }

@@ -100,12 +100,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function openList(): Promise<HTMLInputElement> {
-  app = createApp(ModelControl);
-  app.mount(host);
-  // Vue ignores bubbling events stamped in the same millisecond its parent
-  // listener was attached; real user clicks happen after the mount task.
-  await new Promise((resolve) => setTimeout(resolve, 0));
+async function enterModels(): Promise<HTMLInputElement> {
   host.querySelector<HTMLButtonElement>('.ai-model-chip')!.click();
   await nextTick();
   host.querySelector<HTMLButtonElement>('.ai-pop-model')!.click();
@@ -114,10 +109,18 @@ async function openList(): Promise<HTMLInputElement> {
   return host.querySelector<HTMLInputElement>('.ai-pop-search-input')!;
 }
 
+async function openList(): Promise<HTMLInputElement> {
+  app = createApp(ModelControl);
+  app.mount(host);
+  // Vue ignores bubbling events stamped in the same millisecond its parent
+  // listener was attached; real user clicks happen after the mount task.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  return enterModels();
+}
+
 function rows(): string[] {
-  const names = ['Alpha Mini', 'Beta Large', 'Gamma'];
   return [...host.querySelectorAll('.ai-pop-model-row')]
-    .map((node) => names.find((name) => node.textContent?.includes(name)) ?? '');
+    .map((node) => node.querySelector('.ai-pop-model-title .oa-marquee')?.getAttribute('title') ?? '');
 }
 
 function groupChips(): HTMLButtonElement[] {
@@ -226,4 +229,62 @@ it('finds models by group name, external API name and display name in the search
   expect(rows()).toEqual(['Gamma']);
   await type('Beta');
   expect(rows()).toEqual(['Beta Large']);
+});
+
+it('highlights the current model when the picker reopens with a group chip left active', async () => {
+  selectedID.value = 'c';
+  await openList();
+  chip('slow').click();
+  await nextTick();
+  expect(rows()).toEqual(['Alpha Mini', 'Beta Large']);
+
+  document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await nextTick();
+  expect(host.querySelector('.ai-model-chip')!.getAttribute('aria-expanded')).toBe('false');
+
+  const search = await enterModels();
+  expect(rows()).toEqual(['Alpha Mini', 'Beta Large', 'Gamma']);
+  expect(chip(t('modelGroupAll')).getAttribute('aria-pressed')).toBe('true');
+  expect(host.querySelector('.ai-pop-model-row.highlight')?.textContent).toContain('Gamma');
+  search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await nextTick();
+  expect(selectedID.value).toBe('c');
+});
+
+it('highlights the current model when the picker reopens with an active search query', async () => {
+  selectedID.value = 'c';
+  const search = await openList();
+  search.value = 'beta';
+  search.dispatchEvent(new Event('input'));
+  await nextTick();
+  expect(rows()).toEqual(['Beta Large']);
+
+  document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await nextTick();
+
+  const reopened = await enterModels();
+  expect(reopened.value).toBe('');
+  expect(rows()).toEqual(['Alpha Mini', 'Beta Large', 'Gamma']);
+  expect(host.querySelector('.ai-pop-model-row.highlight')?.textContent).toContain('Gamma');
+});
+
+it('drops a chosen group when it leaves the listing instead of reactivating it on a reload', async () => {
+  await openList();
+  chip('slow').click();
+  await nextTick();
+  expect(rows()).toEqual(['Alpha Mini', 'Beta Large']);
+
+  models.value = [
+    model('d', 'Delta', { group_names: ['default'] }),
+    model('e', 'Epsilon', { group_names: ['default'] }),
+  ];
+  await nextTick();
+  expect(host.querySelector('.ai-pop-groups')).toBeNull();
+  expect(rows()).toEqual(['Delta', 'Epsilon']);
+
+  models.value = [ALPHA, BETA, GAMMA];
+  await nextTick();
+  expect(rows()).toEqual(['Alpha Mini', 'Beta Large', 'Gamma']);
+  expect(chip(t('modelGroupAll')).getAttribute('aria-pressed')).toBe('true');
+  expect(chip('slow').getAttribute('aria-pressed')).toBe('false');
 });

@@ -823,9 +823,9 @@ func (s *Store) ListForUser(ctx context.Context, groupID string, isAdmin bool) (
 			JOIN user_groups g ON g.id = ?
 			LEFT JOIN group_models gm ON gm.group_id = g.id AND gm.model_id = m.id
 			WHERE m.enabled = ? AND p.enabled = ? AND m.hidden = ?
-			  AND (g.allow_all_models = ? OR gm.group_id IS NOT NULL)
+			  AND (g.allow_all_models = ? OR (gm.group_id IS NOT NULL AND gm.access IN (?, ?)))
 			ORDER BY m.sort_order, m.display_name`
-		args = []any{true, AccessUse, groupID, true, true, false, true}
+		args = []any{true, AccessUse, groupID, true, true, false, true, AccessUse, AccessView}
 	}
 
 	rows, err := s.db.Query(ctx, query, args...)

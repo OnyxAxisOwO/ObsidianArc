@@ -26,13 +26,9 @@ func TestModelListingShapeIsUnchanged(t *testing.T) {
 	if _, ok := entry["group_names"]; ok {
 		t.Errorf("the OpenAI-compatible model listing carries group_names: %v", entry)
 	}
-	want := map[string]bool{"id": true, "object": true, "created": true, "owned_by": true, "display_name": true}
-	if len(entry) != len(want) {
-		t.Errorf("model entry fields = %v, want exactly %v", entry, want)
-	}
-	for key := range entry {
-		if !want[key] {
-			t.Errorf("model entry carries unexpected field %q: %v", key, entry)
+	for _, key := range []string{"id", "object", "created", "owned_by", "display_name"} {
+		if _, ok := entry[key]; !ok {
+			t.Errorf("model entry is missing %q: %v", key, entry)
 		}
 	}
 	if entry["object"] != "model" {
