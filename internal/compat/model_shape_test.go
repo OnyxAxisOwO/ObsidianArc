@@ -31,6 +31,17 @@ func TestModelListingShapeIsUnchanged(t *testing.T) {
 			t.Errorf("model entry is missing %q: %v", key, entry)
 		}
 	}
+	// description is the one deliberately additive field; anything else is a
+	// contract change this package did not ask for.
+	allowed := map[string]bool{
+		"id": true, "object": true, "created": true, "owned_by": true,
+		"display_name": true, "description": true,
+	}
+	for key := range entry {
+		if !allowed[key] {
+			t.Errorf("model entry carries unexpected field %q: %v", key, entry)
+		}
+	}
 	if entry["object"] != "model" {
 		t.Errorf("entry object = %v, want model", entry["object"])
 	}
