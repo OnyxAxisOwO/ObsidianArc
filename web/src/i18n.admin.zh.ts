@@ -1097,6 +1097,10 @@ export const zhAdmin: Record<AdminKey, string> = {
   // --- the API, from administration
   apiEnabled: '开启 API',
   apiEnabledHint: '在 /v1 提供兼容 OpenAI 的接口，使用用户自行创建的密钥鉴权。通过接口产生的用量与网页对话共用同一份配额。',
+  pricingEnabled: '开启模型广场',
+  pricingEnabledHint: '发布 /pricing 页面及只读的 /api/pricing 接口。关闭后所有人访问都会得到“不存在”的结果。',
+  pricingPublic: '允许匿名访问',
+  pricingPublicHint: '允许未登录访客查看模型广场。关闭后会引导他们登录；已登录账号始终可以访问。',
   groupApiAccess: '可以使用 API',
   groupApiAccessHint: '该组成员可以创建密钥并调用 /v1。管理员不受此限制。',
 

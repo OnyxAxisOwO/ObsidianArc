@@ -95,7 +95,7 @@ const SEARCH_GROUPS = {
     'purgeNowConfirm',
   ],
   apiKeys: [
-    'apiKeys', 'apiEnabled', 'apiEnabledHint',
+    'apiKeys', 'apiEnabled', 'apiEnabledHint', 'pricingEnabled', 'pricingEnabledHint', 'pricingPublic', 'pricingPublicHint',
   ],
 } satisfies Record<string, StringKey[]>;
 // The bound on settings.AttachmentPurgeDays (internal/admin/instance.go). Its
@@ -223,6 +223,8 @@ const form = ref({
   purgeDailyAt: '',
   orphanMinutes: 60 as number | null,
   apiEnabled: false,
+  pricingEnabled: true,
+  pricingPublic: true,
   themeMode: 'auto',
   themeAccent: '',
   themeCustomAccent: '',
@@ -316,6 +318,8 @@ function collect(): Record<string, string> {
     'chat.web_search_endpoint': form.value.webSearchEndpoint.trim(),
     'chat.web_search_results': String(form.value.webSearchResults ?? 5),
     'api.enabled': String(form.value.apiEnabled),
+    'pricing.enabled': String(form.value.pricingEnabled),
+    'pricing.public': String(form.value.pricingPublic),
     'attachments.max_mb': String(form.value.attachmentMaxMB ?? 6),
     'attachments.retain': String(form.value.attachmentRetain),
     'images.history': String(form.value.imageHistory),
@@ -617,6 +621,8 @@ async function load(): Promise<void> {
       purgeDailyAt: values['attachments.purge_daily_at'] ?? '',
       orphanMinutes: Number(values['attachments.orphan_minutes'] ?? 60),
       apiEnabled: values['api.enabled'] === 'true',
+      pricingEnabled: values['pricing.enabled'] === 'true',
+      pricingPublic: values['pricing.public'] === 'true',
       themeMode: values['theme.mode'] || 'auto',
       themeAccent: values['theme.accent'] ?? '',
       themeCustomAccent: values['theme.custom_accent'] ?? '',
@@ -932,6 +938,8 @@ onMounted(load);
       </AdminControlCard>
       <AdminControlCard id="apiKeys" v-show="visible('apiKeys')" :title="t('apiKeys')" :icon="IconKey">
         <OaSwitchField v-model="form.apiEnabled" :label="t('apiEnabled')" :hint="t('apiEnabledHint')" />
+        <OaSwitchField v-model="form.pricingEnabled" :label="t('pricingEnabled')" :hint="t('pricingEnabledHint')" />
+        <OaSwitchField v-model="form.pricingPublic" :label="t('pricingPublic')" :hint="t('pricingPublicHint')" />
       </AdminControlCard>
     </template>
     <template #right="{ visible }">

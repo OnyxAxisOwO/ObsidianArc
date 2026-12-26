@@ -1103,6 +1103,10 @@ export const enAdmin = {
   // --- the API, from administration
   apiEnabled: 'Enable the API',
   apiEnabledHint: 'Serves an OpenAI-compatible interface at /v1, authenticated with keys users create for themselves. Turns count against the same quota as the chat.',
+  pricingEnabled: 'Enable the model square',
+  pricingEnabledHint: 'Publishes the /pricing page and its read-only /api/pricing endpoint. Off makes both answer as missing for everyone.',
+  pricingPublic: 'Allow anonymous access',
+  pricingPublicHint: 'Lets signed-out visitors read the square. Off sends them to sign in; signed-in accounts keep access either way.',
   groupApiAccess: 'May use the API',
   groupApiAccessHint: 'Members can create keys and call /v1. Administrators may regardless.',
 

@@ -660,8 +660,8 @@ export const ADMIN_FEATURES: AdminFeatureItem[] = [
     id: 'apiKeys',
     pageSlug: 'settings',
     titleKey: 'apiKeys',
-    searchKeys: ['apiEnabled', 'apiEnabledHint'],
-    keywords: ['开放 API Key', 'API接口开关', 'enable api keys', 'api access'],
+    searchKeys: ['apiEnabled', 'apiEnabledHint', 'pricingEnabled', 'pricingEnabledHint', 'pricingPublic', 'pricingPublicHint'],
+    keywords: ['开放 API Key', 'API接口开关', '模型广场', '价格表', 'enable api keys', 'api access', 'model square', 'pricing'],
   },
   {
     id: 'backupSettings',
