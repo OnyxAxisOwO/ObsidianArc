@@ -730,3 +730,98 @@ func TestPricingEndpointImageEndpointsRequireOpenAIProvider(t *testing.T) {
 		t.Fatalf("anthropic image endpoints = %v, want %v", entry.Endpoints, want)
 	}
 }
+func TestPricingEndpointRoutedModelsUseTargetProviderKind(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	openAI := pricingProviderKind(t, in, admin, "OpenAI Provider", "openai", "https://openai.example/v1", "sk-openai-0123")
+	anthropic := pricingProviderKind(t, in, admin, "Anthropic Provider", "anthropic", "https://anthropic.example", "sk-anth-0123")
+	disabledRes := in.do(http.MethodPost, "/api/admin/providers", map[string]any{
+		"name": "Disabled Provider", "kind": "openai", "base_url": "https://disabled.example/v1", "api_key": "sk-disabled-0123", "enabled": false,
+	}, admin)
+	if disabledRes.Code != http.StatusCreated {
+		t.Fatalf("create disabled provider: %d %s", disabledRes.Code, disabledRes.Body.String())
+	}
+	disabled := decode[struct{ Provider struct{ ID string } }](t, disabledRes).Provider.ID
+
+	anthTarget := pricingModel(t, in, admin, map[string]any{
+		"provider_id": anthropic, "model_id": "hidden-anth-target", "display_name": "Hidden Anthropic Target",
+		"enabled": true, "hidden": true, "supports_image_gen": true,
+	})
+	openTarget := pricingModel(t, in, admin, map[string]any{
+		"provider_id": openAI, "model_id": "hidden-open-target", "display_name": "Hidden OpenAI Target",
+		"enabled": true, "hidden": true, "supports_image_gen": true,
+	})
+	disabledTarget := pricingModel(t, in, admin, map[string]any{
+		"provider_id": disabled, "model_id": "hidden-disabled-target", "display_name": "Hidden Disabled Target",
+		"enabled": true, "hidden": true, "supports_image_gen": true,
+	})
+
+	// (1) OpenAI route row -> Anthropic target (target supports image generation).
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": openAI, "model_id": "route-openai-to-anthropic", "api_name": "route-openai-to-anthropic",
+		"display_name": "Route OpenAI to Anthropic", "enabled": true, "supports_image_gen": true, "route_to_id": anthTarget,
+	})
+	// (2) Anthropic route row -> OpenAI target.
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": anthropic, "model_id": "route-anthropic-to-openai", "api_name": "route-anthropic-to-openai",
+		"display_name": "Route Anthropic to OpenAI", "enabled": true, "supports_image_gen": true, "route_to_id": openTarget,
+	})
+	// (4) Route row without image capability stays chat-only even to an OpenAI target.
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": openAI, "model_id": "route-no-image-capability", "api_name": "route-no-image-capability",
+		"display_name": "Route No Image Capability", "enabled": true, "route_to_id": openTarget,
+	})
+	// (5) Route to a disabled provider's target must not 500; it falls back to
+	// the route row's own kind (Anthropic, no image endpoints).
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": anthropic, "model_id": "route-to-disabled-provider", "api_name": "route-to-disabled-provider",
+		"display_name": "Route to Disabled Provider", "enabled": true, "supports_image_gen": true, "route_to_id": disabledTarget,
+	})
+	// (3) Non-routed rows keep their own provider behaviour.
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": openAI, "model_id": "plain-openai-image", "api_name": "plain-openai-image",
+		"display_name": "Plain OpenAI Image", "enabled": true, "supports_image_gen": true,
+	})
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": anthropic, "model_id": "plain-anthropic-image", "api_name": "plain-anthropic-image",
+		"display_name": "Plain Anthropic Image", "enabled": true, "supports_image_gen": true,
+	})
+
+	res := in.do(http.MethodGet, "/api/pricing", nil, nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("anonymous pricing with routed models: %d %s", res.Code, res.Body.String())
+	}
+	square := decode[model.SquareResponse](t, res)
+	wantChat := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
+	wantImage := append(append([]string{}, wantChat...), "/v1/images/generations", "/v1/images/edits")
+	cases := []struct {
+		apiName string
+		want    []string
+	}{
+		{"route-openai-to-anthropic", wantChat},
+		{"route-anthropic-to-openai", wantImage},
+		{"route-no-image-capability", wantChat},
+		{"route-to-disabled-provider", wantChat},
+		{"plain-openai-image", wantImage},
+		{"plain-anthropic-image", wantChat},
+	}
+	if len(square.Models) != len(cases) {
+		t.Fatalf("models = %+v, want %d listed route/plain rows (hidden targets excluded)", square.Models, len(cases))
+	}
+	for _, tc := range cases {
+		entry := squareModelNamed(t, square, tc.apiName)
+		if !reflect.DeepEqual(entry.Endpoints, tc.want) {
+			t.Errorf("%s endpoints = %v, want %v", tc.apiName, entry.Endpoints, tc.want)
+		}
+	}
+	body := res.Body.String()
+	for _, secret := range []string{
+		"hidden-anth-target", "hidden-open-target", "hidden-disabled-target",
+		"Hidden Anthropic Target", "Hidden OpenAI Target", "Hidden Disabled Target",
+		anthropic, openAI, disabled,
+	} {
+		if strings.Contains(body, secret) {
+			t.Errorf("pricing body leaks target/provider detail %q: %s", secret, body)
+		}
+	}
+}

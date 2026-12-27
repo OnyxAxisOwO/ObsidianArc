@@ -163,9 +163,24 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 			claims[PublicName(record.APIName, record.ModelID)]++
 		}
 	}
+	// Runtime routing is one hop: a routed row is dialled through its target's
+	// provider, while its capabilities stay the listed row's. Look up the
+	// unique target provider kinds once for the whole listing.
+	routeTargets := make([]string, 0)
+	seenTargets := map[string]bool{}
+	for _, record := range records {
+		if record.RouteToID != "" && !seenTargets[record.RouteToID] {
+			seenTargets[record.RouteToID] = true
+			routeTargets = append(routeTargets, record.RouteToID)
+		}
+	}
+	targetKinds, err := h.models.RouteProviderKinds(ctx, routeTargets)
+	if err != nil {
+		return httpx.Internal(err)
+	}
 	models := make([]SquareModel, 0, len(records))
 	for _, record := range records {
-		models = append(models, toSquareModel(record, claims[PublicName(record.APIName, record.ModelID)]))
+		models = append(models, toSquareModel(record, claims[PublicName(record.APIName, record.ModelID)], effectiveProviderKind(record, targetKinds)))
 	}
 
 	// Only groups that can reach at least one visible model are published:
@@ -222,14 +237,14 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 	})
 }
 
-func toSquareModel(record Model, claims int) SquareModel {
+func toSquareModel(record Model, claims int, providerKind adapter.Kind) SquareModel {
 	out := SquareModel{
 		DisplayName:  record.DisplayName,
 		Description:  record.Description,
 		Avatar:       record.Avatar,
 		Usable:       record.Usable,
 		Capabilities: record.Capabilities,
-		Endpoints:    squareEndpoints(record),
+		Endpoints:    squareEndpoints(record, providerKind),
 		Pricing:      quotePricing(record),
 	}
 	if record.Usable {
@@ -241,16 +256,32 @@ func toSquareModel(record Model, claims int) SquareModel {
 	return out
 }
 
+// effectiveProviderKind is the provider kind runtime Authorize will dial for
+// this row. A route is one hop: the call goes through the target's provider,
+// while the capabilities stay the listed row's. A missing target (dangling
+// route) or one whose provider is disabled falls back to the listed row's own
+// kind rather than failing the catalogue.
+func effectiveProviderKind(record Model, targetKinds map[string]adapter.Kind) adapter.Kind {
+	if record.RouteToID != "" {
+		if kind, ok := targetKinds[record.RouteToID]; ok && kind != "" {
+			return kind
+		}
+	}
+	return record.ProviderKind
+}
+
 // squareEndpoints lists the /v1 routes the compatibility layer serves for the
 // model. The layer translates between OpenAI Chat, Anthropic Messages and
 // OpenAI Responses for every provider, so a chat model answers on all three.
 // Both image routes are served by the compatibility layer for the OpenAI
 // adapter, which handles generations and edits alike. The Anthropic adapter
 // refuses image generation, so an image-capable row behind it must not
-// advertise endpoints that can only fail.
-func squareEndpoints(m Model) []string {
+// advertise endpoints that can only fail. providerKind is the effective kind
+// (the route target's when routed), and SupportsImageGen stays the listed
+// row's, matching what compat/images.go checks at runtime.
+func squareEndpoints(m Model, providerKind adapter.Kind) []string {
 	out := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
-	if m.SupportsImageGen && m.ProviderKind == adapter.KindOpenAI {
+	if m.SupportsImageGen && providerKind == adapter.KindOpenAI {
 		out = append(out, "/v1/images/generations", "/v1/images/edits")
 	}
 	return out

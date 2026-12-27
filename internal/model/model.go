@@ -836,6 +836,42 @@ func (s *Store) ListForUser(ctx context.Context, groupID string, isAdmin bool) (
 	return collect(rows, true, true)
 }
 
+// RouteProviderKinds resolves the provider kind of each route target model in
+// one batched query for the unique target ids. Targets whose provider is
+// disabled are left out so callers fall back to the listed row's own kind;
+// missing ids (dangling routes) are likewise absent rather than an error.
+func (s *Store) RouteProviderKinds(ctx context.Context, targetIDs []string) (map[string]adapter.Kind, error) {
+	out := make(map[string]adapter.Kind, len(targetIDs))
+	if len(targetIDs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(targetIDs)), ", ")
+	args := make([]any, 0, len(targetIDs)+1)
+	for _, id := range targetIDs {
+		args = append(args, id)
+	}
+	args = append(args, true)
+	rows, err := s.db.Query(ctx,
+		`SELECT m.id, p.kind FROM models m JOIN providers p ON p.id = m.provider_id
+		 WHERE m.id IN (`+placeholders+`) AND p.enabled = ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("model: route provider kinds: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var kind adapter.Kind
+		if err := rows.Scan(&id, &kind); err != nil {
+			return nil, fmt.Errorf("model: scan route provider kind: %w", err)
+		}
+		out[id] = kind
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("model: route provider kinds: %w", err)
+	}
+	return out, nil
+}
+
 // FindAPIModel resolves one API-facing model name without materialising full
 // model and provider rows for the whole catalogue on every generation.
 //

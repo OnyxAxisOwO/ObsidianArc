@@ -1,11 +1,13 @@
 package model
 
 import (
+	"context"
 	"math"
 	"reflect"
 	"testing"
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/adapter"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/provider"
 )
 
 func TestPricingQuotePerMillionResolvesInheritedRatesAndMultipliers(t *testing.T) {
@@ -235,13 +237,15 @@ func TestSquareModelPublicIdentityAndViewOnlyCopyableRef(t *testing.T) {
 	// the upstream id private.
 	unaliased := toSquareModel(Model{
 		ID: rowID, ModelID: "vendor/upstream-model", DisplayName: "Friendly", Usable: true,
-	}, 1)
+		ProviderKind: adapter.KindOpenAI,
+	}, 1, adapter.KindOpenAI)
 	if unaliased.APIName != "vendor/upstream-model" {
 		t.Fatalf("unaliased api_name = %q, want the model id fallback", unaliased.APIName)
 	}
 	aliased := toSquareModel(Model{
 		ID: rowID, ModelID: "vendor/upstream-model", APIName: "public-alias", DisplayName: "Friendly", Usable: true,
-	}, 1)
+		ProviderKind: adapter.KindOpenAI,
+	}, 1, adapter.KindOpenAI)
 	if aliased.APIName != "public-alias" {
 		t.Fatalf("aliased api_name = %q, want public-alias", aliased.APIName)
 	}
@@ -251,7 +255,7 @@ func TestSquareModelPublicIdentityAndViewOnlyCopyableRef(t *testing.T) {
 		ID: rowID, ModelID: "vendor/upstream-model", DisplayName: "View Only",
 		Description: "Visible without use permission", Usable: false,
 		Pricing: Pricing{PricingMode: PricingLegacy},
-	}, 1)
+	}, 1, adapter.KindOpenAI)
 	if viewOnly.APIName != "" {
 		t.Fatalf("view-only api_name = %q, want empty", viewOnly.APIName)
 	}
@@ -260,27 +264,121 @@ func TestSquareModelPublicIdentityAndViewOnlyCopyableRef(t *testing.T) {
 	}
 }
 
-func TestSquareEndpointsFollowCapabilitiesAndProviderKind(t *testing.T) {
-	chat := squareEndpoints(Model{})
+func TestSquareEndpointsFollowCapabilitiesAndEffectiveProviderKind(t *testing.T) {
 	wantChat := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
+	wantImage := append(append([]string{}, wantChat...), "/v1/images/generations", "/v1/images/edits")
+
+	chat := squareEndpoints(Model{}, "")
 	if !reflect.DeepEqual(chat, wantChat) {
 		t.Fatalf("chat endpoints = %v, want %v", chat, wantChat)
 	}
-	openAI := squareEndpoints(Model{
-		ProviderKind: adapter.KindOpenAI,
-		Capabilities: Capabilities{SupportsImageGen: true},
-	})
-	wantImage := append(append([]string{}, wantChat...), "/v1/images/generations", "/v1/images/edits")
-	if !reflect.DeepEqual(openAI, wantImage) {
-		t.Fatalf("openai image endpoints = %v, want %v", openAI, wantImage)
+	// Non-routed rows use their own provider's kind.
+	if got := squareEndpoints(Model{
+		ProviderKind: adapter.KindOpenAI, Capabilities: Capabilities{SupportsImageGen: true},
+	}, adapter.KindOpenAI); !reflect.DeepEqual(got, wantImage) {
+		t.Fatalf("openai image endpoints = %v, want %v", got, wantImage)
 	}
 	// The Anthropic adapter refuses image generation, so an image-capable row
 	// behind it must not advertise endpoints that can only fail.
-	anthropic := squareEndpoints(Model{
-		ProviderKind: adapter.KindAnthropic,
+	if got := squareEndpoints(Model{
+		ProviderKind: adapter.KindAnthropic, Capabilities: Capabilities{SupportsImageGen: true},
+	}, adapter.KindAnthropic); !reflect.DeepEqual(got, wantChat) {
+		t.Fatalf("anthropic image endpoints = %v, want only chat endpoints %v", got, wantChat)
+	}
+}
+
+func TestEffectiveProviderKindFollowsRouteTarget(t *testing.T) {
+	const targetID = "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+	targetKinds := map[string]adapter.Kind{
+		targetID: adapter.KindAnthropic,
+	}
+
+	// A non-routed row keeps its own provider kind; a routed row uses the
+	// target's provider kind because Authorize sends the call there.
+	if got := effectiveProviderKind(Model{ProviderKind: adapter.KindOpenAI}, nil); got != adapter.KindOpenAI {
+		t.Fatalf("non-routed kind = %q, want openai", got)
+	}
+	if got := effectiveProviderKind(Model{ProviderKind: adapter.KindOpenAI, RouteToID: targetID}, targetKinds); got != adapter.KindAnthropic {
+		t.Fatalf("routed kind = %q, want anthropic target kind", got)
+	}
+
+	// Missing targets (dangling route) and disabled-provider targets absent
+	// from the lookup fall back to the listed row's kind instead of failing.
+	if got := effectiveProviderKind(Model{ProviderKind: adapter.KindOpenAI, RouteToID: "missing"}, targetKinds); got != adapter.KindOpenAI {
+		t.Fatalf("missing target kind = %q, want listed row fallback", got)
+	}
+	if got := effectiveProviderKind(Model{ProviderKind: adapter.KindAnthropic, RouteToID: targetID}, nil); got != adapter.KindAnthropic {
+		t.Fatalf("nil target kind map fallback = %q, want listed row kind", got)
+	}
+
+	// (1) OpenAI route row -> Anthropic target: no image endpoints.
+	openAIRoute := Model{
+		ProviderKind: adapter.KindOpenAI, RouteToID: targetID,
 		Capabilities: Capabilities{SupportsImageGen: true},
+	}
+	kind := effectiveProviderKind(openAIRoute, targetKinds)
+	if got := squareEndpoints(openAIRoute, kind); !reflect.DeepEqual(got, []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}) {
+		t.Fatalf("openai route to anthropic endpoints = %v, want chat only", got)
+	}
+
+	// (2) Anthropic route row -> OpenAI target: image endpoints advertised.
+	openAITargets := map[string]adapter.Kind{targetID: adapter.KindOpenAI}
+	anthropicRoute := Model{
+		ProviderKind: adapter.KindAnthropic, RouteToID: targetID,
+		Capabilities: Capabilities{SupportsImageGen: true},
+	}
+	kind = effectiveProviderKind(anthropicRoute, openAITargets)
+	wantImage := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/images/generations", "/v1/images/edits"}
+	if got := squareEndpoints(anthropicRoute, kind); !reflect.DeepEqual(got, wantImage) {
+		t.Fatalf("anthropic route to openai endpoints = %v, want %v", got, wantImage)
+	}
+
+	// (4) The capability is the listed row's: supports_image_gen=false stays
+	// chat-only even when the target is an OpenAI image model.
+	noImageRoute := Model{ProviderKind: adapter.KindAnthropic, RouteToID: targetID}
+	kind = effectiveProviderKind(noImageRoute, openAITargets)
+	if got := squareEndpoints(noImageRoute, kind); !reflect.DeepEqual(got, []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}) {
+		t.Fatalf("route row without image capability endpoints = %v, want chat only", got)
+	}
+}
+
+func TestRouteProviderKindsLooksUpUniqueTargetsInOneQuery(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	createProvider := func(name string, kind adapter.Kind, enabled bool) provider.Provider {
+		t.Helper()
+		record, err := f.providers.Create(ctx, provider.CreateInput{
+			Name: name, Kind: kind, BaseURL: "https://" + name + ".example/v1", APIKey: "sk-test-key-1234", Enabled: enabled,
+		}, true)
+		if err != nil {
+			t.Fatalf("create provider %s: %v", name, err)
+		}
+		return record
+	}
+	openAI := createProvider("openai", adapter.KindOpenAI, true)
+	anthropic := createProvider("anthropic", adapter.KindAnthropic, true)
+	disabled := createProvider("disabled", adapter.KindOpenAI, false)
+
+	openTarget := f.model(t, openAI.ID, "openai-target")
+	anthropicTarget := f.model(t, anthropic.ID, "anthropic-target")
+	disabledTarget := f.model(t, disabled.ID, "disabled-target")
+
+	kinds, err := f.models.RouteProviderKinds(ctx, []string{
+		openTarget.ID, anthropicTarget.ID, disabledTarget.ID, openTarget.ID,
+		"01ARZ3NDEKTSV4RRFFQ69G5FAV",
 	})
-	if !reflect.DeepEqual(anthropic, wantChat) {
-		t.Fatalf("anthropic image endpoints = %v, want only chat endpoints %v", anthropic, wantChat)
+	if err != nil {
+		t.Fatalf("RouteProviderKinds: %v", err)
+	}
+	want := map[string]adapter.Kind{
+		openTarget.ID:      adapter.KindOpenAI,
+		anthropicTarget.ID: adapter.KindAnthropic,
+	}
+	if !reflect.DeepEqual(kinds, want) {
+		t.Fatalf("route provider kinds = %+v, want %+v (disabled provider and missing ids absent)", kinds, want)
+	}
+	empty, err := f.models.RouteProviderKinds(ctx, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty lookup = %+v / %v, want an empty map and no error", empty, err)
 	}
 }
