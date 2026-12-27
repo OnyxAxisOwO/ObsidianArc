@@ -70,6 +70,11 @@ type PricingQuote struct {
 	Tiered     bool                    `json:"tiered,omitempty"`
 	TierMode   TierMode                `json:"tier_mode,omitempty"`
 	Tiers      []PricingQuoteTier      `json:"tiers,omitempty"`
+	// ImageRequestPrice is the per-picture base at group multiplier 1 as image
+	// billing settles it: CalculateCost(empty, 1).Credits, already rounded to
+	// micros for per_million rates and unrounded for legacy weights. Nil means
+	// the model has no effective image endpoint; a non-nil 0 means a free image.
+	ImageRequestPrice *float64 `json:"image_request_price,omitempty"`
 }
 
 // PricingQuoteTier is one resolved context bracket, effective at a group
@@ -255,6 +260,10 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 }
 
 func toSquareModel(record Model, claims int, providerKind adapter.Kind, groupNames []string) SquareModel {
+	pricing := quotePricing(record)
+	if pricing.ImageRequestPrice != nil && !supportsImageEndpoint(record, providerKind) {
+		pricing.ImageRequestPrice = nil
+	}
 	out := SquareModel{
 		DisplayName:  record.DisplayName,
 		Description:  record.Description,
@@ -262,7 +271,7 @@ func toSquareModel(record Model, claims int, providerKind adapter.Kind, groupNam
 		Usable:       record.Usable,
 		Capabilities: record.Capabilities,
 		Endpoints:    squareEndpoints(record, providerKind),
-		Pricing:      quotePricing(record),
+		Pricing:      pricing,
 		GroupNames:   groupNames,
 	}
 	if record.Usable {
@@ -342,24 +351,32 @@ func effectiveProviderKind(record Model, targetKinds map[string]adapter.Kind) ad
 // row's, matching what compat/images.go checks at runtime.
 func squareEndpoints(m Model, providerKind adapter.Kind) []string {
 	out := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
-	if m.SupportsImageGen && providerKind == adapter.KindOpenAI {
+	if supportsImageEndpoint(m, providerKind) {
 		out = append(out, "/v1/images/generations", "/v1/images/edits")
 	}
 	return out
 }
 
+func supportsImageEndpoint(m Model, providerKind adapter.Kind) bool {
+	return m.SupportsImageGen && providerKind == adapter.KindOpenAI
+}
+
 func quotePricing(m Model) PricingQuote {
 	modelMult := m.effectiveMultiplier(1)
-	// Image calls settle CalculateCost(empty, 1).Credits times the group
-	// multiplier, so quotes take their request base from that same value: it is
-	// already rounded to micros for per-million rates and stays unrounded for
-	// legacy weights until settlement rounds the scaled charge once.
-	requestBase := m.CalculateCost(adapter.Usage{}, 1).Credits
+	var imageRequestPrice *float64
+	if m.SupportsImageGen {
+		// Image calls settle CalculateCost(empty, 1).Credits times the group
+		// multiplier. Keep it separate from request_price, which stays the raw
+		// chat rate for ordinary and hybrid models alike.
+		base := m.CalculateCost(adapter.Usage{}, 1).Credits
+		imageRequestPrice = &base
+	}
 	if m.PricingMode != PricingPerMillion {
 		return PricingQuote{
-			Mode: PricingLegacy,
+			Mode:              PricingLegacy,
+			ImageRequestPrice: imageRequestPrice,
 			Legacy: &PricingQuoteLegacy{
-				Request:        requestBase,
+				Request:        m.Request * modelMult,
 				InputPer1k:     m.InputToken * modelMult,
 				OutputPer1k:    m.OutputToken * modelMult,
 				ReasoningPer1k: m.ReasoningToken * modelMult,
@@ -369,22 +386,16 @@ func quotePricing(m Model) PricingQuote {
 
 	rates := m.Pricing.baseRates()
 	tiers := sortPricingTiers(m.Pricing.PricingTiers)
-	quote := PricingQuote{Mode: PricingPerMillion}
+	quote := PricingQuote{Mode: PricingPerMillion, ImageRequestPrice: imageRequestPrice}
 	if len(tiers) > 0 {
 		quote.Tiered = true
 		quote.TierMode = m.PricingTierMode
 		if !quote.TierMode.Valid() {
 			quote.TierMode = TierModeFlat
 		}
-		for i, tier := range tiers {
+		for _, tier := range tiers {
 			resolved := rates.applyTier(tier)
 			bracketMult := modelMult * resolved.tierMult
-			requestPrice := max(0.0, m.RequestPrice) * bracketMult
-			if i == 0 {
-				// An image request has no input tokens and selects the first
-				// bracket, which is where its per-image base comes from.
-				requestPrice = requestBase
-			}
 			quote.Tiers = append(quote.Tiers, PricingQuoteTier{
 				UpToTokens:            tier.UpToTokens,
 				InputPricePerM:        resolved.input * bracketMult,
@@ -393,7 +404,7 @@ func quotePricing(m Model) PricingQuote {
 				CacheReadPricePerM:    resolved.cacheRead * bracketMult,
 				CacheWritePricePerM:   resolved.cacheWrite5m * bracketMult,
 				CacheWrite1hPricePerM: resolved.cacheWrite1h * bracketMult,
-				RequestPrice:          requestPrice,
+				RequestPrice:          max(0.0, m.RequestPrice) * bracketMult,
 				Multiplier:            bracketMult,
 			})
 		}
@@ -417,7 +428,7 @@ func quotePricing(m Model) PricingQuote {
 		CacheReadPerM:    rates.cacheRead * modelMult,
 		CacheWritePerM:   rates.cacheWrite5m * modelMult,
 		CacheWrite1hPerM: rates.cacheWrite1h * modelMult,
-		RequestPrice:     requestBase,
+		RequestPrice:     max(0.0, m.RequestPrice) * modelMult,
 	}
 	return quote
 }

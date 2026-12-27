@@ -2,8 +2,10 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/adapter"
@@ -217,51 +219,136 @@ func TestPricingQuoteLegacyPreservesWeightsAndNeverZeroesNonZeroRates(t *testing
 	}
 }
 
-func TestPricingQuoteRequestBaseMatchesImageSettlement(t *testing.T) {
+func TestPricingQuotePreservesChatRequestPricesBeforeSettlement(t *testing.T) {
+	chat := Model{Pricing: Pricing{
+		PricingMode:     PricingPerMillion,
+		RequestPrice:    0.0000004,
+		PriceMultiplier: 1,
+	}}
+	quote := quotePricing(chat)
+	if quote.PerMillion == nil || quote.PerMillion.RequestPrice != 0.0000004 {
+		t.Fatalf("chat request price = %+v, want raw 4e-7", quote.PerMillion)
+	}
+	cost := chat.CalculateCost(adapter.Usage{InputTokens: 10}, 2)
+	if cost.CostMicros != 1 {
+		t.Fatalf("settled chat cost = %d micros, want 1", cost.CostMicros)
+	}
+	if math.Abs(cost.RequestFee-0.0000008) > 1e-15 {
+		t.Fatalf("settled chat request fee = %v, want 8e-7", cost.RequestFee)
+	}
+
+	// A tiered hybrid row keeps the raw chat request rate in every bracket,
+	// while its image base is the separately settled CalculateCost value.
+	hybrid := Model{
+		Capabilities: Capabilities{SupportsImageGen: true},
+		Pricing: Pricing{
+			PricingMode:     PricingPerMillion,
+			RequestPrice:    0.0000004,
+			PriceMultiplier: 1,
+			PricingTierMode: TierModeFlat,
+			PricingTiers: []PricingTier{
+				{UpToTokens: 4096, InputPricePerM: 1, OutputPricePerM: 2, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1, Multiplier: 1},
+				{UpToTokens: 0, InputPricePerM: 1, OutputPricePerM: 2, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1, Multiplier: 2},
+			},
+		},
+	}
+	hybridQuote := quotePricing(hybrid)
+	if hybridQuote.PerMillion == nil || hybridQuote.PerMillion.RequestPrice != 0.0000004 {
+		t.Fatalf("hybrid scalar chat request = %+v, want raw 4e-7", hybridQuote.PerMillion)
+	}
+	if len(hybridQuote.Tiers) != 2 || hybridQuote.Tiers[0].RequestPrice != 0.0000004 {
+		t.Fatalf("hybrid tiers = %+v, want first chat request 4e-7", hybridQuote.Tiers)
+	}
+	if hybridQuote.Tiers[1].RequestPrice != 0.0000008 {
+		t.Fatalf("hybrid second chat request = %v, want raw 8e-7", hybridQuote.Tiers[1].RequestPrice)
+	}
+	if hybridQuote.ImageRequestPrice == nil || *hybridQuote.ImageRequestPrice != 0 {
+		t.Fatalf("hybrid image base = %v, want explicit 0", hybridQuote.ImageRequestPrice)
+	}
+}
+
+func TestPricingQuoteImageBaseMatchesImageSettlement(t *testing.T) {
 	cases := []struct {
-		name       string
-		model      Model
-		group      float64
-		wantMicros int64
+		name          string
+		model         Model
+		group         float64
+		wantMicros    int64
+		wantChatPrice float64
 	}{
 		{
-			name:       "per-million rounded at 1x then scaled",
-			model:      Model{Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.005, PriceMultiplier: 0.3335}},
-			group:      2,
-			wantMicros: 3336,
+			name:          "per-million rounded at 1x then scaled",
+			model:         Model{Capabilities: Capabilities{SupportsImageGen: true}, Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.005, PriceMultiplier: 0.3335}},
+			group:         2,
+			wantMicros:    3336,
+			wantChatPrice: 0.005 * 0.3335,
 		},
 		{
-			name:       "per-million settles to free",
-			model:      Model{Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.000001, PriceMultiplier: 0.4}},
-			group:      2,
-			wantMicros: 0,
+			name:          "per-million image settles to free",
+			model:         Model{Capabilities: Capabilities{SupportsImageGen: true}, Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.000001, PriceMultiplier: 0.4}},
+			group:         2,
+			wantMicros:    0,
+			wantChatPrice: 0.000001 * 0.4,
 		},
 		{
-			name:       "per-million settles to two micros",
-			model:      Model{Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.000001, PriceMultiplier: 0.6}},
-			group:      2,
-			wantMicros: 2,
+			name:          "per-million image settles to two micros",
+			model:         Model{Capabilities: Capabilities{SupportsImageGen: true}, Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.000001, PriceMultiplier: 0.6}},
+			group:         2,
+			wantMicros:    2,
+			wantChatPrice: 0.000001 * 0.6,
+		},
+		{
+			name:          "legacy keeps raw precision until one settlement rounding",
+			model:         Model{Capabilities: Capabilities{SupportsImageGen: true}, Weights: Weights{Request: 0.005}, Pricing: Pricing{PricingMode: PricingLegacy, PriceMultiplier: 0.3335}},
+			group:         2,
+			wantMicros:    3335,
+			wantChatPrice: 0.005 * 0.3335,
+		},
+		{
+			name:          "legacy tiny image settles once",
+			model:         Model{Capabilities: Capabilities{SupportsImageGen: true}, Weights: Weights{Request: 0.000001}, Pricing: Pricing{PricingMode: PricingLegacy, PriceMultiplier: 0.6}},
+			group:         2,
+			wantMicros:    1,
+			wantChatPrice: 0.000001 * 0.6,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			quote := quotePricing(tc.model)
-			if quote.PerMillion == nil {
-				t.Fatalf("quote = %+v, want a per_million quote", quote)
+			if quote.ImageRequestPrice == nil {
+				t.Fatalf("quote = %+v, want an image base", quote)
 			}
 			wantBase := tc.model.CalculateCost(adapter.Usage{}, 1).Credits
-			if quote.PerMillion.RequestPrice != wantBase {
-				t.Fatalf("quote request base = %v, want CalculateCost(empty, 1).Credits = %v", quote.PerMillion.RequestPrice, wantBase)
+			if *quote.ImageRequestPrice != wantBase {
+				t.Fatalf("image base = %v, want CalculateCost(empty, 1).Credits = %v", *quote.ImageRequestPrice, wantBase)
 			}
-			if got := UnitsToMicros(quote.PerMillion.RequestPrice * tc.group); got != tc.wantMicros {
+			if got := UnitsToMicros(*quote.ImageRequestPrice * tc.group); got != tc.wantMicros {
 				t.Fatalf("single-image settlement = %d micros, want %d", got, tc.wantMicros)
+			}
+			switch quote.Mode {
+			case PricingPerMillion:
+				if quote.PerMillion == nil || math.Abs(quote.PerMillion.RequestPrice-tc.wantChatPrice) > 1e-15 {
+					t.Fatalf("chat request price = %+v, want raw %v", quote.PerMillion, tc.wantChatPrice)
+				}
+			case PricingLegacy:
+				if quote.Legacy == nil || math.Abs(quote.Legacy.Request-tc.wantChatPrice) > 1e-15 {
+					t.Fatalf("legacy chat request price = %+v, want raw %v", quote.Legacy, tc.wantChatPrice)
+				}
+			}
+			if tc.wantMicros == 0 && tc.model.PricingMode == PricingPerMillion && tc.model.Pricing.RequestPrice == 0.000001 {
+				payload, err := json.Marshal(quote)
+				if err != nil {
+					t.Fatalf("marshal quote: %v", err)
+				}
+				if !strings.Contains(string(payload), `"image_request_price":0`) {
+					t.Fatalf("quote JSON = %s, want an explicit image_request_price 0", payload)
+				}
 			}
 		})
 	}
 }
 
-func TestPricingQuoteTieredImageBaseUsesEmptyUsageCost(t *testing.T) {
-	model := Model{Pricing: Pricing{
+func TestPricingQuoteTieredImageBaseIsSeparateFromChatRequestPrices(t *testing.T) {
+	model := Model{Capabilities: Capabilities{SupportsImageGen: true}, Pricing: Pricing{
 		PricingMode:     PricingPerMillion,
 		RequestPrice:    0.005,
 		PriceMultiplier: 0.3335,
@@ -275,48 +362,73 @@ func TestPricingQuoteTieredImageBaseUsesEmptyUsageCost(t *testing.T) {
 	if len(quote.Tiers) != 2 {
 		t.Fatalf("tiers = %+v, want 2 brackets", quote.Tiers)
 	}
+	if quote.ImageRequestPrice == nil {
+		t.Fatalf("quote = %+v, want an image base", quote)
+	}
 	wantBase := model.CalculateCost(adapter.Usage{}, 1).Credits
-	if quote.Tiers[0].RequestPrice != wantBase {
-		t.Fatalf("first bracket request base = %v, want CalculateCost(empty, 1).Credits = %v", quote.Tiers[0].RequestPrice, wantBase)
+	if *quote.ImageRequestPrice != wantBase {
+		t.Fatalf("image base = %v, want CalculateCost(empty, 1).Credits = %v", *quote.ImageRequestPrice, wantBase)
 	}
-	if quote.PerMillion == nil || quote.PerMillion.RequestPrice != wantBase {
-		t.Fatalf("scalar request base = %+v, want %v", quote.PerMillion, wantBase)
+	if got := UnitsToMicros(*quote.ImageRequestPrice * 2); got != 3336 {
+		t.Fatalf("single-image settlement = %d micros, want 3336", got)
 	}
-	if got := UnitsToMicros(quote.Tiers[0].RequestPrice * 2); got != 3336 {
-		t.Fatalf("first bracket single-image settlement = %d micros, want 3336", got)
+	if want := 0.005 * 0.3335; math.Abs(quote.Tiers[0].RequestPrice-want) > 1e-15 {
+		t.Fatalf("first bracket chat request = %v, want raw %v", quote.Tiers[0].RequestPrice, want)
 	}
-	// Later brackets are chat per-request rates and keep their raw precision.
+	if quote.PerMillion == nil || quote.PerMillion.RequestPrice != quote.Tiers[0].RequestPrice {
+		t.Fatalf("scalar chat request = %+v, want the raw first bracket rate", quote.PerMillion)
+	}
 	if want := 0.005 * 0.3335 * 1.5; math.Abs(quote.Tiers[1].RequestPrice-want) > 1e-12 {
-		t.Fatalf("second bracket request price = %v, want %v", quote.Tiers[1].RequestPrice, want)
+		t.Fatalf("second bracket chat request = %v, want raw %v", quote.Tiers[1].RequestPrice, want)
 	}
 }
 
-func TestPricingQuoteLegacyImageBaseKeepsUnroundedCredits(t *testing.T) {
-	model := Model{
-		Weights: Weights{Request: 0.005},
-		Pricing: Pricing{PricingMode: PricingLegacy, PriceMultiplier: 0.3335},
+func TestSquareModelImageBaseFollowsEffectiveImageEndpoints(t *testing.T) {
+	base := Model{
+		ID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", ModelID: "vendor/image-chat", DisplayName: "Image Chat", Usable: true,
+		ProviderKind: adapter.KindOpenAI,
+		Capabilities: Capabilities{SupportsImageGen: true},
+		Pricing:      Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.005, PriceMultiplier: 0.3335},
 	}
-	quote := quotePricing(model)
-	if quote.Legacy == nil {
-		t.Fatalf("quote = %+v, want a legacy quote", quote)
+	withImage := toSquareModel(base, 1, adapter.KindOpenAI, []string{"Default"})
+	if withImage.Pricing.ImageRequestPrice == nil || *withImage.Pricing.ImageRequestPrice != base.CalculateCost(adapter.Usage{}, 1).Credits {
+		t.Fatalf("image quote = %+v, want CalculateCost(empty, 1).Credits", withImage.Pricing)
 	}
-	wantBase := model.CalculateCost(adapter.Usage{}, 1).Credits
-	if quote.Legacy.Request != wantBase {
-		t.Fatalf("legacy request base = %v, want CalculateCost(empty, 1).Credits = %v", quote.Legacy.Request, wantBase)
+	if withImage.Pricing.PerMillion == nil || math.Abs(withImage.Pricing.PerMillion.RequestPrice-0.005*0.3335) > 1e-15 {
+		t.Fatalf("chat quote = %+v, want the raw chat request price", withImage.Pricing.PerMillion)
 	}
-	if got := UnitsToMicros(quote.Legacy.Request * 2); got != 3335 {
-		t.Fatalf("legacy single-image settlement = %d micros, want 3335 (one rounding, not pre-rounded)", got)
+
+	// Anthropic refuses image generation, so the effective endpoints carry no
+	// image price even though the row is marked image-capable.
+	withoutImage := toSquareModel(base, 1, adapter.KindAnthropic, []string{"Default"})
+	if withoutImage.Pricing.ImageRequestPrice != nil {
+		t.Fatalf("anthropic image quote = %v, want omitted", *withoutImage.Pricing.ImageRequestPrice)
 	}
-	tiny := Model{
-		Weights: Weights{Request: 0.000001},
-		Pricing: Pricing{PricingMode: PricingLegacy, PriceMultiplier: 0.6},
+	payload, err := json.Marshal(withoutImage.Pricing)
+	if err != nil {
+		t.Fatalf("marshal quote: %v", err)
 	}
-	tinyQuote := quotePricing(tiny)
-	if tinyQuote.Legacy == nil {
-		t.Fatalf("tiny quote = %+v, want a legacy quote", tinyQuote)
+	if strings.Contains(string(payload), "image_request_price") {
+		t.Fatalf("quote JSON = %s, want image_request_price omitted", payload)
 	}
-	if got := UnitsToMicros(tinyQuote.Legacy.Request * 2); got != 1 {
-		t.Fatalf("tiny legacy single-image settlement = %d micros, want 1", got)
+
+	chatOnly := base
+	chatOnly.Capabilities.SupportsImageGen = false
+	plain := toSquareModel(chatOnly, 1, adapter.KindOpenAI, nil)
+	if plain.Pricing.ImageRequestPrice != nil {
+		t.Fatalf("chat-only image quote = %v, want omitted", *plain.Pricing.ImageRequestPrice)
+	}
+
+	free := Model{
+		Capabilities: Capabilities{SupportsImageGen: true},
+		Pricing:      Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.0000004, PriceMultiplier: 1},
+	}
+	freeEntry := toSquareModel(free, 1, adapter.KindOpenAI, nil)
+	if freeEntry.Pricing.ImageRequestPrice == nil || *freeEntry.Pricing.ImageRequestPrice != 0 {
+		t.Fatalf("free image quote = %+v, want explicit 0", freeEntry.Pricing.ImageRequestPrice)
+	}
+	if freeEntry.Pricing.PerMillion == nil || freeEntry.Pricing.PerMillion.RequestPrice != 0.0000004 {
+		t.Fatalf("free model chat quote = %+v, want raw 4e-7", freeEntry.Pricing.PerMillion)
 	}
 }
 

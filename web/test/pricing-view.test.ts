@@ -68,8 +68,10 @@ const GROUPED: PricingResponse = {
     {
       ...SQUARE.models[0]!, api_name: 'img-openai', display_name: 'Image OpenAI', supports_image_gen: true,
       group_names: ['Default'],
+      endpoints: ['/v1/chat/completions', '/v1/messages', '/v1/responses', '/v1/images/generations', '/v1/images/edits'],
       pricing: {
         mode: 'per_million',
+        image_request_price: 0.5,
         per_million: { input_per_m: 4, output_per_m: 20, thinking_per_m: 20, cache_read_per_m: 4, cache_write_per_m: 4, cache_write_1h_per_m: 4, request_price: 0.5 },
       },
     },
@@ -159,6 +161,12 @@ function mapRateRows(container: Element | null): Record<string, string> {
 
 function ratesOf(card: HTMLElement): Record<string, string> {
   return mapRateRows(card);
+}
+
+function imageRate(card: HTMLElement): string | null {
+  const row = card.querySelector('.oa-pricing-image .oa-pricing-rate');
+  if (!row) return null;
+  return `${row.querySelector('dt')?.textContent?.trim()}=${row.querySelector('dd')?.textContent?.trim()}`;
 }
 
 function rateGroups(card: HTMLElement): Array<{ bound: string; rates: Record<string, string>; request: string | null }> {
@@ -342,7 +350,7 @@ describe('the model square page', () => {
     expect(block.querySelector('.oa-pricing-request .oa-pricing-unit')).toBeNull();
   });
 
-  it('labels the request fee per returned image for image models', async () => {
+  it('shows a per-image price separately from the chat request fee for image-capable models', async () => {
     await mountPricing({
       ...SQUARE,
       models: [{
@@ -352,6 +360,7 @@ describe('the model square page', () => {
         endpoints: ['/v1/chat/completions', '/v1/messages', '/v1/responses', '/v1/images/generations'],
         pricing: {
           mode: 'per_million',
+          image_request_price: 1.5,
           per_million: {
             input_per_m: 1, output_per_m: 2, thinking_per_m: 2,
             cache_read_per_m: 1, cache_write_per_m: 1, cache_write_1h_per_m: 1, request_price: 1.5,
@@ -361,11 +370,13 @@ describe('the model square page', () => {
     });
     const card = cardNamed('Painter Model');
     expect(card.textContent).toContain(t('pricingImages'));
+    expect(imageRate(card)).toBe(`${t('pricingPerImage')}=1.5`);
     expect(ratesOf(card)[t('pricingPerImage')]).toBe('1.5');
-    expect(ratesOf(card)[t('pricingRequest')]).toBeUndefined();
+    expect(ratesOf(card)[t('pricingRequest')]).toBe('1.5');
+    expect(card.querySelectorAll('.oa-pricing-image')).toHaveLength(1);
   });
 
-  it('labels only the zero-input image bracket as per image and later tiers as chat requests', async () => {
+  it('keeps image pricing separate from every chat tier instead of sharing the first bracket', async () => {
     await mountPricing({
       ...SQUARE,
       models: [{
@@ -376,6 +387,7 @@ describe('the model square page', () => {
         endpoints: ['/v1/chat/completions', '/v1/images/generations'],
         pricing: {
           mode: 'per_million', tiered: true, tier_mode: 'flat',
+          image_request_price: 0.01,
           per_million: { input_per_m: 1, output_per_m: 2, thinking_per_m: 2, cache_read_per_m: 1, cache_write_per_m: 1, cache_write_1h_per_m: 1, request_price: 0.01 },
           tiers: [
             {
@@ -393,12 +405,12 @@ describe('the model square page', () => {
       default_group: 'Double',
     });
 
-    const groups = rateGroups(cardNamed('Painter Tiered'));
-    expect(groups).toEqual([
+    const card = cardNamed('Painter Tiered');
+    expect(rateGroups(card)).toEqual([
       {
         bound: 'Input ≤4096',
         rates: { Input: '2', Output: '4', 'Cache read / write': '2 / 2' },
-        request: `${t('pricingPerImage')}=0.02`,
+        request: `${t('pricingRequest')}=0.02`,
       },
       {
         bound: 'Input >4096',
@@ -406,10 +418,12 @@ describe('the model square page', () => {
         request: `${t('pricingRequest')}=0.08`,
       },
     ]);
-    expect(groups[1]?.request).not.toContain(t('pricingPerImage'));
+    expect(imageRate(card)).toBe(`${t('pricingPerImage')}=0.02`);
+    expect(card.querySelectorAll('.oa-pricing-image')).toHaveLength(1);
+    expect(card.querySelector('.oa-pricing-rates-block .oa-pricing-image')).toBeNull();
   });
 
-  it('settles per-image prices at whole micros and shows a free image price', async () => {
+  it('settles per-image prices at whole micros apart from raw chat request fees', async () => {
     const image = (
       name: string,
       pricing: PricingResponse['models'][number]['pricing'],
@@ -418,40 +432,117 @@ describe('the model square page', () => {
       api_name: name.toLowerCase().replaceAll(' ', '-'), display_name: name,
       supports_image_gen: true,
       group_names: ['Double'],
-      endpoints: ['/v1/images/generations'],
+      endpoints: ['/v1/chat/completions', '/v1/images/generations'],
       pricing,
     });
-    const perMillion = (request: number): PricingResponse['models'][number]['pricing'] => ({
+    const perMillion = (request: number, imageBase: number): PricingResponse['models'][number]['pricing'] => ({
       mode: 'per_million',
+      image_request_price: imageBase,
       per_million: {
         input_per_m: 0, output_per_m: 0, thinking_per_m: 0,
         cache_read_per_m: 0, cache_write_per_m: 0, cache_write_1h_per_m: 0, request_price: request,
       },
     });
-    const legacy = (request: number): PricingResponse['models'][number]['pricing'] => ({
+    const legacy = (request: number, imageBase: number): PricingResponse['models'][number]['pricing'] => ({
       mode: 'legacy',
+      image_request_price: imageBase,
       legacy: { request, input_per_1k: 0, output_per_1k: 0, reasoning_per_1k: 0 },
     });
+    const microsBase = (value: number): number => Math.round(value * 1_000_000) / 1_000_000;
+    const tiny = 0.005 * 0.3335;
     await mountPricing({
       ...SQUARE,
       models: [
-        image('Tiny multiplier', perMillion(0.005 * 0.3335)),
-        image('Rounds to free', perMillion(0.000001 * 0.4)),
-        image('Rounds to two', perMillion(0.000001 * 0.6)),
-        image('Free image', perMillion(0)),
-        image('Legacy tiny', legacy(0.005 * 0.3335)),
-        image('Legacy single round', legacy(0.000001 * 0.6)),
+        image('Tiny multiplier', perMillion(tiny, microsBase(tiny))),
+        image('Rounds to free', perMillion(0.0000004, microsBase(0.0000004))),
+        image('Rounds to two', perMillion(0.0000006, microsBase(0.0000006))),
+        image('Free image', perMillion(0, 0)),
+        image('Legacy tiny', legacy(tiny, tiny)),
+        image('Legacy single round', legacy(0.0000006, 0.0000006)),
       ],
       groups: [{ name: 'Double', billing_multiplier: 2 }],
       default_group: 'Double',
     });
 
     expect(ratesOf(cardNamed('Tiny multiplier'))[t('pricingPerImage')]).toBe('0.003336');
+    expect(ratesOf(cardNamed('Tiny multiplier'))[t('pricingRequest')]).toBe('0.003335');
     expect(ratesOf(cardNamed('Rounds to free'))[t('pricingPerImage')]).toBe('0');
+    expect(ratesOf(cardNamed('Rounds to free'))[t('pricingRequest')]).toBe('0.000001');
     expect(ratesOf(cardNamed('Rounds to two'))[t('pricingPerImage')]).toBe('0.000002');
+    expect(ratesOf(cardNamed('Rounds to two'))[t('pricingRequest')]).toBe('0.000001');
     expect(ratesOf(cardNamed('Free image'))[t('pricingPerImage')]).toBe('0');
+    expect(ratesOf(cardNamed('Free image'))[t('pricingRequest')]).toBeUndefined();
     expect(ratesOf(cardNamed('Legacy tiny'))[t('pricingPerImage')]).toBe('0.003335');
+    expect(ratesOf(cardNamed('Legacy tiny'))[t('pricingRequest')]).toBe('0.003335');
     expect(ratesOf(cardNamed('Legacy single round'))[t('pricingPerImage')]).toBe('0.000001');
+    expect(ratesOf(cardNamed('Legacy single round'))[t('pricingRequest')]).toBe('0.000001');
+  });
+
+  it('keeps an ordinary chat micro request fee raw and displays its scaled value', async () => {
+    await mountPricing({
+      ...SQUARE,
+      models: [{
+        ...SQUARE.models[0]!,
+        api_name: 'micro-chat', display_name: 'Micro Chat',
+        group_names: ['Double'],
+        pricing: {
+          mode: 'per_million',
+          per_million: {
+            input_per_m: 0, output_per_m: 0, thinking_per_m: 0,
+            cache_read_per_m: 0, cache_write_per_m: 0, cache_write_1h_per_m: 0,
+            request_price: 0.0000004,
+          },
+        },
+      }],
+      groups: [{ name: 'Double', billing_multiplier: 2 }],
+      default_group: 'Double',
+    });
+    const card = cardNamed('Micro Chat');
+    expect(imageRate(card)).toBeNull();
+    expect(ratesOf(card)[t('pricingRequest')]).toBe('0.000001');
+  });
+
+  it('does not show an image price without a valid image endpoint', async () => {
+    await mountPricing({
+      ...SQUARE,
+      models: [
+        {
+          ...SQUARE.models[0]!,
+          api_name: 'chat-only-image-flag', display_name: 'Chat Only Flag',
+          supports_image_gen: true,
+          endpoints: ['/v1/chat/completions', '/v1/messages', '/v1/responses'],
+          pricing: {
+            mode: 'per_million',
+            image_request_price: 0.5,
+            per_million: {
+              input_per_m: 4, output_per_m: 20, thinking_per_m: 20,
+              cache_read_per_m: 4, cache_write_per_m: 4, cache_write_1h_per_m: 4, request_price: 0.5,
+            },
+          },
+        },
+        {
+          ...SQUARE.models[0]!,
+          api_name: 'image-endpoint-no-base', display_name: 'Image Endpoint No Base',
+          supports_image_gen: true,
+          endpoints: ['/v1/chat/completions', '/v1/images/generations'],
+          pricing: {
+            mode: 'per_million',
+            per_million: {
+              input_per_m: 4, output_per_m: 20, thinking_per_m: 20,
+              cache_read_per_m: 4, cache_write_per_m: 4, cache_write_1h_per_m: 4, request_price: 0.25,
+            },
+          },
+        },
+      ],
+    });
+    for (const name of ['Chat Only Flag', 'Image Endpoint No Base']) {
+      const card = cardNamed(name);
+      expect(imageRate(card)).toBeNull();
+      expect(ratesOf(card)[t('pricingPerImage')]).toBeUndefined();
+      expect(card.querySelectorAll('.oa-pricing-image')).toHaveLength(0);
+    }
+    expect(ratesOf(cardNamed('Chat Only Flag'))[t('pricingRequest')]).toBe('0.5');
+    expect(ratesOf(cardNamed('Image Endpoint No Base'))[t('pricingRequest')]).toBe('0.25');
   });
 
   it('gives view-only rows no copyable id or button and keeps duplicate display names distinct', async () => {

@@ -45,6 +45,8 @@ export interface PricingQuote {
   tiered?: boolean;
   tier_mode?: TierMode;
   tiers?: PricingQuoteTier[];
+  /** Per-image base at group multiplier 1; absent when no image endpoint applies. */
+  image_request_price?: number;
 }
 
 export interface PricingModel {

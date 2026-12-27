@@ -216,6 +216,21 @@ describe('group multipliers', () => {
     expect(imagePriceMicros(0, 2, 'per_million')).toBe(0);
   });
 
+  it('keeps a tiny chat request fee raw before the group multiplier', () => {
+    const rates = resolveRates({
+      mode: 'per_million',
+      per_million: {
+        input_per_m: 0, output_per_m: 0, thinking_per_m: 0,
+        cache_read_per_m: 0, cache_write_per_m: 0, cache_write_1h_per_m: 0,
+        request_price: 0.0000004,
+      },
+    });
+    expect(rates.request).toBe(0.0000004);
+    const scaled = applyGroupMultiplier(rates, 2);
+    expect(scaled.request).toBe(0.0000008);
+    expect(formatPrice(scaled.request)).toBe('0.000001');
+  });
+
   it('picks the signed-in group, then the default group, then the first listed', () => {
     const base = { models: [], groups: [{ name: 'A', billing_multiplier: 1 }, { name: 'Default', billing_multiplier: 1 }], default_group: 'Default' };
     expect(initialGroupName({ ...base, current_group: { name: 'A', billing_multiplier: 0.5 } })).toBe('A');
