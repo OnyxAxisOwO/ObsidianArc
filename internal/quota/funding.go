@@ -38,9 +38,11 @@ type ledgerKey struct{}
 type ledger struct {
 	mu      sync.Mutex
 	pending []*funding
-	// groupMultiplier is the multiplier the request's reservation was priced
-	// with. Settlement reads it instead of the group row, which an operator can
-	// edit while the turn is in flight.
+	// groupMultiplier is the multiplier the request is priced with. Settlement
+	// reads it instead of the group row, which an operator can edit while the
+	// turn is in flight. One snapshot is kept per request: current server flows
+	// make at most one reservation/turn per request, and a future multi-turn
+	// handler should attach the multiplier per funding instead.
 	groupMultiplier    float64
 	groupMultiplierSet bool
 }
@@ -54,9 +56,11 @@ func validGroupMultiplier(mult float64) bool {
 	return mult > 0 && !math.IsInf(mult, 0)
 }
 
-// RememberGroupMultiplier freezes the group billing multiplier a request was
-// reserved with in that request's ledger. Non-positive or non-finite values
-// are ignored: they cannot price a reservation and must not become a snapshot.
+// RememberGroupMultiplier freezes the group billing multiplier the request is
+// priced with in that request's ledger. The guard calls it before ReserveFor
+// so reservation and settlement read the same value. Non-positive or
+// non-finite values are ignored: they cannot price a reservation and must not
+// become a snapshot.
 func RememberGroupMultiplier(ctx context.Context, mult float64) {
 	if !validGroupMultiplier(mult) {
 		return

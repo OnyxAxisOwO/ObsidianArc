@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"math"
+	"sync"
 	"testing"
 )
 
@@ -40,5 +41,48 @@ func TestGroupMultiplierIgnoresNonPositiveAndNonFiniteValues(t *testing.T) {
 	RememberGroupMultiplier(ctx, 0)
 	if got, ok := GroupMultiplier(ctx); !ok || got != 1.5 {
 		t.Fatalf("multiplier after invalid write = %v, %v; want 1.5, true", got, ok)
+	}
+}
+
+func TestGroupMultiplierConcurrentAccess(t *testing.T) {
+	ctx := WithLedger(context.Background())
+	const (
+		writers = 16
+		reads   = 16
+		rounds  = 100
+	)
+	wanted := []float64{1, 2, 3}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		mult := wanted[i%len(wanted)]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < rounds; j++ {
+				RememberGroupMultiplier(ctx, mult)
+			}
+		}()
+	}
+	for i := 0; i < reads; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < rounds; j++ {
+				got, ok := GroupMultiplier(ctx)
+				if ok && got != wanted[0] && got != wanted[1] && got != wanted[2] {
+					t.Errorf("observed invalid multiplier %v", got)
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	got, ok := GroupMultiplier(ctx)
+	if !ok || (got != wanted[0] && got != wanted[1] && got != wanted[2]) {
+		t.Fatalf("final multiplier = %v, %v; want one of %v", got, ok, wanted)
 	}
 }

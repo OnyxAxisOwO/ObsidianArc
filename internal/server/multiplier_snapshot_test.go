@@ -40,6 +40,83 @@ func TestImageBillingMultiplierChangeInFlightDoesNotOverdrawWallet(t *testing.T)
 	}
 }
 
+// Legacy pricing bills an image through the model's request weight. The frozen
+// multiplier must keep the settlement at the reserved 0.5 credits.
+func TestLegacyImageBillingMultiplierChangeInFlight(t *testing.T) {
+	f := newWalletBilling(t, 1)
+	f.fund(1_000_000)
+	stub := newBlockingStub(t, writeOneImage)
+	createLegacyImageModel(t, f.in, f.admin, stub.server.URL)
+
+	rec := runWhileBlocked(t, f.in.handler,
+		apiRequest(http.MethodPost, "/v1/images/generations", f.token,
+			`{"model":"painter","prompt":"a lighthouse","n":1}`),
+		stub, func() { f.setMultiplier(3) })
+	if rec.Code != http.StatusOK {
+		t.Fatalf("legacy image call status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	assertWalletState(t, f.in, f.member.userID, 500000, 0, 500000)
+	usage := latestUsageSnapshot(t, f.in, f.member.userID)
+	if usage.status != "ok" || usage.costMicros != 500000 || math.Abs(usage.credits-0.5) > 1e-9 {
+		t.Fatalf("usage = %+v, want ok / 0.5 credits / 500000 micros", usage)
+	}
+}
+
+// quota_only charges rolling windows rather than the wallet; the frozen
+// multiplier must keep the 5h counter and usage row at the reserved 0.01.
+func TestQuotaOnlyImageBillingMultiplierChangeInFlight(t *testing.T) {
+	f := newGroupBilling(t, group.BillingQuotaOnly, 1)
+	stub := newBlockingStub(t, writeOneImage)
+	createImageModel(t, f.in, f.admin, stub.server.URL)
+
+	res := f.in.do(http.MethodPut, "/api/admin/quota/policies", map[string]any{
+		"scope": "group", "scope_id": f.groupID,
+		"windows": map[string]any{"5h": map[string]any{"enabled": true, "credits": 0.015}},
+	}, f.admin)
+	if res.Code != http.StatusOK {
+		t.Fatalf("save group quota policy: %d %s", res.Code, res.Body.String())
+	}
+
+	rec := runWhileBlocked(t, f.in.handler,
+		apiRequest(http.MethodPost, "/v1/images/generations", f.token,
+			`{"model":"painter","prompt":"a lighthouse","n":1}`),
+		stub, func() { f.setMultiplier(3) })
+	if rec.Code != http.StatusOK {
+		t.Fatalf("quota_only image call status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	usage := latestUsageSnapshot(t, f.in, f.member.userID)
+	if usage.status != "ok" || usage.costMicros != 10000 || math.Abs(usage.credits-0.01) > 1e-9 ||
+		usage.billingSource != "quota" {
+		t.Fatalf("usage = %+v, want ok / 0.01 credits / 10000 micros / quota source", usage)
+	}
+	var windowCredits float64
+	if err := f.in.db.QueryRow(f.in.t.Context(),
+		`SELECT COALESCE(SUM(credits), 0) FROM usage_counters WHERE scope_key = ? AND window_kind = '5h'`,
+		"u:"+f.member.userID).Scan(&windowCredits); err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(windowCredits-0.01) > 1e-9 {
+		t.Fatalf("5h window credits = %v, want 0.01", windowCredits)
+	}
+	var holds int
+	if err := f.in.db.QueryRow(f.in.t.Context(),
+		`SELECT COUNT(*) FROM wallet_holds WHERE user_id = ?`, f.member.userID).Scan(&holds); err != nil {
+		t.Fatal(err)
+	}
+	if holds != 0 {
+		t.Fatalf("wallet holds = %d, want 0", holds)
+	}
+	bal, err := f.in.server.wallet.Balance(f.in.t.Context(), nil, f.member.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.BalanceMicros != 0 || bal.ReservedMicros != 0 || bal.TotalSpent != 0 {
+		t.Fatalf("wallet changed under quota_only: %+v", bal)
+	}
+}
+
 // Lowering the multiplier in flight keeps the multiplier the reservation was
 // made under (3x), so the charge still matches the hold.
 func TestImageBillingMultiplierDecreaseInFlightKeepsReservedMultiplier(t *testing.T) {
@@ -158,15 +235,19 @@ type walletBilling struct {
 
 func newWalletBilling(t *testing.T, multiplier float64) *walletBilling {
 	t.Helper()
+	return newGroupBilling(t, group.BillingWalletOnly, multiplier)
+}
+
+func newGroupBilling(t *testing.T, mode group.BillingMode, multiplier float64) *walletBilling {
+	t.Helper()
 	in := newInstance(t)
 	admin := in.register("founder", "a-good-password")
 	member := in.register("member", "a-good-password")
 	groupID := storedDefaultGroupID(t, in)
 	allowAll := true
-	walletOnly := group.BillingWalletOnly
 	if _, err := group.NewStore(in.db).Update(t.Context(), nil, groupID, group.Update{
 		AllowAllModels:    &allowAll,
-		BillingMode:       &walletOnly,
+		BillingMode:       &mode,
 		BillingMultiplier: &multiplier,
 	}); err != nil {
 		t.Fatal(err)
@@ -217,6 +298,22 @@ func createImageModel(t *testing.T, in *instance, admin *session, upstreamURL st
 	}, admin)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create image model: %d %s", created.Code, created.Body.String())
+	}
+	return decode[map[string]any](t, created)["model"].(map[string]any)["id"].(string)
+}
+
+func createLegacyImageModel(t *testing.T, in *instance, admin *session, upstreamURL string) string {
+	t.Helper()
+	provider := createProvider(t, in, admin, upstreamURL)
+	created := in.do(http.MethodPost, "/api/admin/models", map[string]any{
+		"provider_id": provider, "model_id": "painter", "display_name": "Painter", "enabled": true,
+		"supports_image_gen": true,
+		"pricing_mode":       "legacy",
+		"request_weight":     0.5,
+		"price_multiplier":   1.0,
+	}, admin)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create legacy image model: %d %s", created.Code, created.Body.String())
 	}
 	return decode[map[string]any](t, created)["model"].(map[string]any)["id"].(string)
 }
@@ -351,19 +448,20 @@ func assertWalletState(t *testing.T, in *instance, userID string, balance, reser
 }
 
 type usageSnapshot struct {
-	credits      float64
-	costMicros   int64
-	status       string
-	inputTokens  int
-	outputTokens int
+	credits       float64
+	costMicros    int64
+	status        string
+	billingSource string
+	inputTokens   int
+	outputTokens  int
 }
 
 func latestUsageSnapshot(t *testing.T, in *instance, userID string) usageSnapshot {
 	t.Helper()
 	var snap usageSnapshot
-	err := in.db.QueryRow(t.Context(), `SELECT credits, cost_micros, status, input_tokens, output_tokens
+	err := in.db.QueryRow(t.Context(), `SELECT credits, cost_micros, status, billing_source, input_tokens, output_tokens
 		FROM usage_records WHERE user_id = ? ORDER BY started_at DESC, id DESC LIMIT 1`, userID).
-		Scan(&snap.credits, &snap.costMicros, &snap.status, &snap.inputTokens, &snap.outputTokens)
+		Scan(&snap.credits, &snap.costMicros, &snap.status, &snap.billingSource, &snap.inputTokens, &snap.outputTokens)
 	if err != nil {
 		t.Fatalf("read usage record: %v", err)
 	}
