@@ -838,8 +838,9 @@ func (s *Store) ListForUser(ctx context.Context, groupID string, isAdmin bool) (
 
 // RouteProviderKinds resolves the provider kind of each route target model in
 // one batched query for the unique target ids. Targets whose provider is
-// disabled are left out so callers fall back to the listed row's own kind;
-// missing ids (dangling routes) are likewise absent rather than an error.
+// disabled or whose model is disabled are left out: Authorize refuses those
+// routes, so callers must not present them as callable. Missing ids (dangling
+// routes) are likewise absent rather than an error.
 func (s *Store) RouteProviderKinds(ctx context.Context, targetIDs []string) (map[string]adapter.Kind, error) {
 	out := make(map[string]adapter.Kind, len(targetIDs))
 	if len(targetIDs) == 0 {
@@ -850,10 +851,10 @@ func (s *Store) RouteProviderKinds(ctx context.Context, targetIDs []string) (map
 	for _, id := range targetIDs {
 		args = append(args, id)
 	}
-	args = append(args, true)
+	args = append(args, true, true)
 	rows, err := s.db.Query(ctx,
 		`SELECT m.id, p.kind FROM models m JOIN providers p ON p.id = m.provider_id
-		 WHERE m.id IN (`+placeholders+`) AND p.enabled = ?`, args...)
+		 WHERE m.id IN (`+placeholders+`) AND m.enabled = ? AND p.enabled = ?`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("model: route provider kinds: %w", err)
 	}

@@ -237,6 +237,10 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 	for _, record := range squareGroups {
 		published[record.Name] = true
 	}
+	defaultGroupName := ""
+	if published[defaultGroup.Name] {
+		defaultGroupName = defaultGroup.Name
+	}
 	adminGroupName := ""
 	if isAdmin && current != nil {
 		adminGroupName = current.Name
@@ -254,7 +258,7 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 	return httpx.WriteJSON(w, http.StatusOK, SquareResponse{
 		Models:       models,
 		Groups:       squareGroups,
-		DefaultGroup: defaultGroup.Name,
+		DefaultGroup: defaultGroupName,
 		CurrentGroup: current,
 	})
 }
@@ -328,14 +332,13 @@ func squareGroupNames(records []Model, allGroups []group.Group, grants map[strin
 
 // effectiveProviderKind is the provider kind runtime Authorize will dial for
 // this row. A route is one hop: the call goes through the target's provider,
-// while the capabilities stay the listed row's. A missing target (dangling
-// route) or one whose provider is disabled falls back to the listed row's own
-// kind rather than failing the catalogue.
+// while the capabilities stay the listed row's. A routed row whose target is
+// missing, disabled or behind a disabled provider has no callable provider,
+// so it returns empty rather than falling back to the listed row's own kind;
+// an unrouted row keeps its own kind.
 func effectiveProviderKind(record Model, targetKinds map[string]adapter.Kind) adapter.Kind {
 	if record.RouteToID != "" {
-		if kind, ok := targetKinds[record.RouteToID]; ok && kind != "" {
-			return kind
-		}
+		return targetKinds[record.RouteToID]
 	}
 	return record.ProviderKind
 }
@@ -350,6 +353,9 @@ func effectiveProviderKind(record Model, targetKinds map[string]adapter.Kind) ad
 // (the route target's when routed), and SupportsImageGen stays the listed
 // row's, matching what compat/images.go checks at runtime.
 func squareEndpoints(m Model, providerKind adapter.Kind) []string {
+	if m.RouteToID != "" && providerKind == "" {
+		return []string{}
+	}
 	out := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
 	if supportsImageEndpoint(m, providerKind) {
 		out = append(out, "/v1/images/generations", "/v1/images/edits")

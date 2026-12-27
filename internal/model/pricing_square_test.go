@@ -524,13 +524,22 @@ func TestEffectiveProviderKindFollowsRouteTarget(t *testing.T) {
 		t.Fatalf("routed kind = %q, want anthropic target kind", got)
 	}
 
-	// Missing targets (dangling route) and disabled-provider targets absent
-	// from the lookup fall back to the listed row's kind instead of failing.
-	if got := effectiveProviderKind(Model{ProviderKind: adapter.KindOpenAI, RouteToID: "missing"}, targetKinds); got != adapter.KindOpenAI {
-		t.Fatalf("missing target kind = %q, want listed row fallback", got)
+	// A route whose target is missing or disabled has no callable provider:
+	// Authorize refuses it, so it must not fall back to the listed row's own
+	// kind and advertise endpoints that cannot answer.
+	missingRoute := Model{ProviderKind: adapter.KindOpenAI, RouteToID: "missing"}
+	if got := effectiveProviderKind(missingRoute, targetKinds); got != "" {
+		t.Fatalf("missing target kind = %q, want no effective kind", got)
 	}
-	if got := effectiveProviderKind(Model{ProviderKind: adapter.KindAnthropic, RouteToID: targetID}, nil); got != adapter.KindAnthropic {
-		t.Fatalf("nil target kind map fallback = %q, want listed row kind", got)
+	if got := squareEndpoints(missingRoute, ""); got == nil || len(got) != 0 {
+		t.Fatalf("missing target endpoints = %#v, want an empty slice", got)
+	}
+	unnamedTargetRoute := Model{ProviderKind: adapter.KindAnthropic, RouteToID: targetID}
+	if got := effectiveProviderKind(unnamedTargetRoute, nil); got != "" {
+		t.Fatalf("nil target kind map = %q, want no effective kind", got)
+	}
+	if got := squareEndpoints(unnamedTargetRoute, ""); got == nil || len(got) != 0 {
+		t.Fatalf("disabled target endpoints = %#v, want an empty slice", got)
 	}
 
 	// (1) OpenAI route row -> Anthropic target: no image endpoints.
@@ -584,9 +593,14 @@ func TestRouteProviderKindsLooksUpUniqueTargetsInOneQuery(t *testing.T) {
 	openTarget := f.model(t, openAI.ID, "openai-target")
 	anthropicTarget := f.model(t, anthropic.ID, "anthropic-target")
 	disabledTarget := f.model(t, disabled.ID, "disabled-target")
+	disabledModelTarget := f.model(t, openAI.ID, "disabled-model-target")
+	disabledModel := false
+	if _, err := f.models.Update(ctx, disabledModelTarget.ID, Update{Enabled: &disabledModel}); err != nil {
+		t.Fatalf("disable target model: %v", err)
+	}
 
 	kinds, err := f.models.RouteProviderKinds(ctx, []string{
-		openTarget.ID, anthropicTarget.ID, disabledTarget.ID, openTarget.ID,
+		openTarget.ID, anthropicTarget.ID, disabledTarget.ID, disabledModelTarget.ID, openTarget.ID,
 		"01ARZ3NDEKTSV4RRFFQ69G5FAV",
 	})
 	if err != nil {
@@ -597,7 +611,7 @@ func TestRouteProviderKindsLooksUpUniqueTargetsInOneQuery(t *testing.T) {
 		anthropicTarget.ID: adapter.KindAnthropic,
 	}
 	if !reflect.DeepEqual(kinds, want) {
-		t.Fatalf("route provider kinds = %+v, want %+v (disabled provider and missing ids absent)", kinds, want)
+		t.Fatalf("route provider kinds = %+v, want %+v (disabled provider, disabled model and missing ids absent)", kinds, want)
 	}
 	empty, err := f.models.RouteProviderKinds(ctx, nil)
 	if err != nil || len(empty) != 0 {

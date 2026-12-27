@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"reflect"
 	"strings"
@@ -96,6 +97,26 @@ func squareModelByDisplay(t *testing.T, square model.SquareResponse, displayName
 	}
 	t.Fatalf("model %q missing from %+v", displayName, square.Models)
 	return model.SquareModel{}
+}
+
+func TestPricingEndpointEmptyCatalogueOmitsDefaultGroup(t *testing.T) {
+	in := newInstance(t)
+	in.register("founder", "a-good-password")
+
+	res := in.do(http.MethodGet, "/api/pricing", nil, nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("anonymous pricing: %d %s", res.Code, res.Body.String())
+	}
+	square := decode[model.SquareResponse](t, res)
+	if len(square.Models) != 0 || len(square.Groups) != 0 {
+		t.Fatalf("empty catalogue = %+v, want no models or groups", square)
+	}
+	if square.DefaultGroup != "" {
+		t.Fatalf("default_group = %q, want empty when no group is published", square.DefaultGroup)
+	}
+	if !strings.Contains(res.Body.String(), `"default_group":""`) {
+		t.Fatalf("body = %s, want an empty default_group", res.Body.String())
+	}
 }
 
 func TestPricingEndpointExposesPublicCatalogueWithoutUpstreamDetails(t *testing.T) {
@@ -758,6 +779,10 @@ func TestPricingEndpointRoutedModelsUseTargetProviderKind(t *testing.T) {
 		"provider_id": disabled, "model_id": "hidden-disabled-target", "display_name": "Hidden Disabled Target",
 		"enabled": true, "hidden": true, "supports_image_gen": true,
 	})
+	disabledModelTarget := pricingModel(t, in, admin, map[string]any{
+		"provider_id": openAI, "model_id": "hidden-disabled-model-target", "display_name": "Hidden Disabled Model Target",
+		"enabled": false, "hidden": true, "supports_image_gen": true,
+	})
 
 	// (1) OpenAI route row -> Anthropic target (target supports image generation).
 	pricingModel(t, in, admin, map[string]any{
@@ -774,11 +799,17 @@ func TestPricingEndpointRoutedModelsUseTargetProviderKind(t *testing.T) {
 		"provider_id": openAI, "model_id": "route-no-image-capability", "api_name": "route-no-image-capability",
 		"display_name": "Route No Image Capability", "enabled": true, "route_to_id": openTarget,
 	})
-	// (5) Route to a disabled provider's target must not 500; it falls back to
-	// the route row's own kind (Anthropic, no image endpoints).
+	// (5) Route to a disabled provider's target must not 500, and must not
+	// claim any callable endpoint.
 	pricingModel(t, in, admin, map[string]any{
 		"provider_id": anthropic, "model_id": "route-to-disabled-provider", "api_name": "route-to-disabled-provider",
 		"display_name": "Route to Disabled Provider", "enabled": true, "supports_image_gen": true, "route_to_id": disabledTarget,
+	})
+	// (6) Route to a disabled target model must not claim callable endpoints,
+	// even though the listed row is enabled behind an enabled provider.
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": anthropic, "model_id": "route-to-disabled-model", "api_name": "route-to-disabled-model",
+		"display_name": "Route to Disabled Model", "enabled": true, "supports_image_gen": true, "route_to_id": disabledModelTarget,
 	})
 	// (3) Non-routed rows keep their own provider behaviour.
 	pricingModel(t, in, admin, map[string]any{
@@ -804,7 +835,8 @@ func TestPricingEndpointRoutedModelsUseTargetProviderKind(t *testing.T) {
 		{"route-openai-to-anthropic", wantChat},
 		{"route-anthropic-to-openai", wantImage},
 		{"route-no-image-capability", wantChat},
-		{"route-to-disabled-provider", wantChat},
+		{"route-to-disabled-provider", []string{}},
+		{"route-to-disabled-model", []string{}},
 		{"plain-openai-image", wantImage},
 		{"plain-anthropic-image", wantChat},
 	}
@@ -816,11 +848,32 @@ func TestPricingEndpointRoutedModelsUseTargetProviderKind(t *testing.T) {
 		if !reflect.DeepEqual(entry.Endpoints, tc.want) {
 			t.Errorf("%s endpoints = %v, want %v", tc.apiName, entry.Endpoints, tc.want)
 		}
+		if len(tc.want) == 0 {
+			if entry.Pricing.ImageRequestPrice != nil {
+				t.Errorf("%s image_request_price = %v, want omitted on an uncallable route", tc.apiName, *entry.Pricing.ImageRequestPrice)
+			}
+		}
 	}
 	body := res.Body.String()
+	var raw struct {
+		Models []struct {
+			APIName   string          `json:"api_name"`
+			Endpoints json.RawMessage `json:"endpoints"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal([]byte(body), &raw); err != nil {
+		t.Fatalf("decode raw pricing body: %v", err)
+	}
+	for _, entry := range raw.Models {
+		if entry.APIName == "route-to-disabled-provider" || entry.APIName == "route-to-disabled-model" {
+			if string(entry.Endpoints) != "[]" {
+				t.Errorf("%s raw endpoints = %s, want []", entry.APIName, entry.Endpoints)
+			}
+		}
+	}
 	for _, secret := range []string{
-		"hidden-anth-target", "hidden-open-target", "hidden-disabled-target",
-		"Hidden Anthropic Target", "Hidden OpenAI Target", "Hidden Disabled Target",
+		"hidden-anth-target", "hidden-open-target", "hidden-disabled-target", "hidden-disabled-model-target",
+		"Hidden Anthropic Target", "Hidden OpenAI Target", "Hidden Disabled Target", "Hidden Disabled Model Target",
 		anthropic, openAI, disabled,
 	} {
 		if strings.Contains(body, secret) {
