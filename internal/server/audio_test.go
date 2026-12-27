@@ -20,12 +20,13 @@ import (
 type audioStub struct {
 	server *httptest.Server
 
-	mu          sync.Mutex
-	status      int
-	contentType string
-	body        string
-	truncate    bool
-	paths       []string
+	mu              sync.Mutex
+	status          int
+	contentType     string
+	contentEncoding string
+	body            string
+	truncate        bool
+	paths           []string
 }
 
 func newAudioStub(t *testing.T) *audioStub {
@@ -35,10 +36,13 @@ func newAudioStub(t *testing.T) *audioStub {
 		raw, _ := io.ReadAll(r.Body)
 		_ = raw
 		stub.mu.Lock()
-		status, contentType, body, truncate := stub.status, stub.contentType, stub.body, stub.truncate
+		status, contentType, contentEncoding, body, truncate := stub.status, stub.contentType, stub.contentEncoding, stub.body, stub.truncate
 		stub.paths = append(stub.paths, r.URL.Path)
 		stub.mu.Unlock()
 		w.Header().Set("Content-Type", contentType)
+		if contentEncoding != "" {
+			w.Header().Set("Content-Encoding", contentEncoding)
+		}
 		if truncate {
 			w.Header().Set("Content-Length", strconv.Itoa(len(body)+64))
 		}
@@ -52,13 +56,19 @@ func newAudioStub(t *testing.T) *audioStub {
 func (s *audioStub) reply(status int, contentType, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.status, s.contentType, s.body, s.truncate = status, contentType, body, false
+	s.status, s.contentType, s.contentEncoding, s.body, s.truncate = status, contentType, "", body, false
+}
+
+func (s *audioStub) replyEncoded(status int, contentType, encoding, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status, s.contentType, s.contentEncoding, s.body, s.truncate = status, contentType, encoding, body, false
 }
 
 func (s *audioStub) truncateReply(status int, contentType, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.status, s.contentType, s.body, s.truncate = status, contentType, body, true
+	s.status, s.contentType, s.contentEncoding, s.body, s.truncate = status, contentType, "", body, true
 }
 
 func (s *audioStub) calls() int {
@@ -658,6 +668,7 @@ func TestAudioNonAudioSuccessIsRejectedWithoutCharge(t *testing.T) {
 		{"text/html", "<html>login https://internal.example</html>", false},
 		{"application/json", `{"error":{"message":"secret https://internal.example"}}`, false},
 		{"text/html", "<html>login https://internal.example</html>", true},
+		{"application/json", `{"error":{"message":"upstream error http://provider.internal secret sk-mock-upstream-secret-123"}}`, true},
 	}
 	for i, tc := range responses {
 		upstream.reply(http.StatusOK, tc.contentType, tc.body)
@@ -673,7 +684,7 @@ func TestAudioNonAudioSuccessIsRejectedWithoutCharge(t *testing.T) {
 		if code := errorCodeFromBody(t, res.Body.Bytes()); code != "provider_error" {
 			t.Errorf("case %d: code = %q, want provider_error", i, code)
 		}
-		if body := res.Body.String(); strings.Contains(body, "internal.example") || strings.Contains(body, "login") || strings.Contains(body, "secret") {
+		if body := res.Body.String(); strings.Contains(body, "internal.example") || strings.Contains(body, "provider.internal") || strings.Contains(body, "sk-mock-upstream-secret-123") || strings.Contains(body, "login") || strings.Contains(body, "secret") {
 			t.Errorf("case %d: provider content reached the caller: %s", i, body)
 		}
 	}
@@ -697,6 +708,15 @@ func TestAudioNonAudioSuccessIsRejectedWithoutCharge(t *testing.T) {
 	}
 	if count != 0 {
 		t.Errorf("%d rejected calls were charged", count)
+	}
+	var errorRows int
+	if err := in.db.QueryRow(t.Context(),
+		`SELECT COUNT(*) FROM usage_records WHERE user_id = ? AND status = 'error' AND error_code = 'provider_error' AND credits = 0 AND cost_micros = 0`,
+		member.userID).Scan(&errorRows); err != nil {
+		t.Fatal(err)
+	}
+	if errorRows != len(responses) {
+		t.Errorf("error usage rows = %d, want %d", errorRows, len(responses))
 	}
 }
 
@@ -761,5 +781,89 @@ func TestAudioTruncatedStreamIsNotCharged(t *testing.T) {
 	}
 	if bal.BalanceMicros != 900_000 || bal.ReservedMicros != 0 {
 		t.Errorf("wallet after recovery = balance %d reserved %d, want 900000/0", bal.BalanceMicros, bal.ReservedMicros)
+	}
+}
+
+// A compressed upstream body must not be relayed as audio and billed; the
+// caller gets a neutral error and the account keeps its balance and no hold.
+func TestAudioCompressedResponseIsRejectedWithoutCharge(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	member := in.register("member", "a-good-password")
+	upstream := newAudioStub(t)
+	provider := createAudioProvider(t, in, admin, upstream)
+	createAudioModel(t, in, admin, provider, map[string]any{"supports_tts": true, "supports_asr": true})
+	grantDefaultGroupWallet(t, in, 1)
+	in.enableAPI(admin)
+	token := in.mintKey(member)
+	fundWallet(t, in, member.userID, 1_000_000)
+
+	cases := []struct {
+		contentType string
+		encoding    string
+		transcribe  bool
+	}{
+		{"audio/mpeg", "gzip", false},
+		{"application/json", "gzip", true},
+		{"text/plain", "deflate", true},
+		{"application/json", "br", true},
+	}
+	for i, tc := range cases {
+		upstream.replyEncoded(http.StatusOK, tc.contentType, tc.encoding, "compressed-provider-bytes")
+		var res *httptest.ResponseRecorder
+		if tc.transcribe {
+			res = postAudioMultipart(t, in, "/v1/audio/transcriptions", token, "Voice Model", []byte("audio"))
+		} else {
+			res = in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token, `{"model":"Voice Model","input":"hello"}`)
+		}
+		if res.Code != http.StatusBadGateway {
+			t.Fatalf("case %d: status = %d, want 502: %s", i, res.Code, res.Body.String())
+		}
+		if code := errorCodeFromBody(t, res.Body.Bytes()); code != "provider_error" {
+			t.Errorf("case %d: code = %q, want provider_error", i, code)
+		}
+		body := res.Body.String()
+		for _, leaked := range []string{tc.encoding, "compressed-provider-bytes", "Content-Encoding"} {
+			if strings.Contains(body, leaked) {
+				t.Errorf("case %d: response leaked %q: %s", i, leaked, body)
+			}
+		}
+	}
+
+	bal, err := in.server.wallet.Balance(t.Context(), nil, member.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.BalanceMicros != 1_000_000 || bal.ReservedMicros != 0 {
+		t.Errorf("wallet after compressed rejections = balance %d reserved %d, want 1000000/0", bal.BalanceMicros, bal.ReservedMicros)
+	}
+	var holds int
+	if err := in.db.QueryRow(t.Context(), `SELECT COUNT(*) FROM wallet_holds WHERE user_id = ?`, member.userID).Scan(&holds); err != nil {
+		t.Fatal(err)
+	}
+	if holds != 0 {
+		t.Errorf("wallet_holds = %d, want 0", holds)
+	}
+	var charged int
+	if err := in.db.QueryRow(t.Context(),
+		`SELECT COUNT(*) FROM usage_records WHERE user_id = ? AND (credits != 0 OR cost_micros != 0)`, member.userID).Scan(&charged); err != nil {
+		t.Fatal(err)
+	}
+	if charged != 0 {
+		t.Errorf("%d compressed responses were charged", charged)
+	}
+
+	// Explicit identity is still an ordinary answer.
+	upstream.replyEncoded(http.StatusOK, "audio/mpeg", "identity", "audio-bytes")
+	ok := in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token, `{"model":"Voice Model","input":"hello"}`)
+	if ok.Code != http.StatusOK || ok.Body.String() != "audio-bytes" {
+		t.Fatalf("identity speech: %d %s", ok.Code, ok.Body.String())
+	}
+	bal, err = in.server.wallet.Balance(t.Context(), nil, member.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.BalanceMicros != 900_000 || bal.ReservedMicros != 0 {
+		t.Errorf("wallet after identity call = balance %d reserved %d, want 900000/0", bal.BalanceMicros, bal.ReservedMicros)
 	}
 }

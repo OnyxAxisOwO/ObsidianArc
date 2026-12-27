@@ -414,26 +414,34 @@ func TestTranscribeNonASCIIFilenameStaysInPlainFilenameParameter(t *testing.T) {
 
 func TestAudioRejectsUnexpectedSuccessfulResponses(t *testing.T) {
 	cases := []struct {
-		name        string
-		transcribe  bool
-		status      int
-		contentType string
-		body        string
+		name            string
+		transcribe      bool
+		status          int
+		contentType     string
+		contentEncoding string
+		body            string
 	}{
-		{"speech html", false, http.StatusOK, "text/html", "<html>login</html>"},
-		{"speech json error", false, http.StatusOK, "application/json", `{"error":"provider url"}`},
-		{"speech text", false, http.StatusOK, "text/plain", "oops"},
-		{"speech 204", false, http.StatusNoContent, "audio/mpeg", ""},
-		{"speech 206", false, http.StatusPartialContent, "audio/mpeg", "part"},
-		{"transcription html", true, http.StatusOK, "text/html", "<html>login</html>"},
-		{"transcription audio", true, http.StatusOK, "audio/mpeg", "bytes"},
-		{"transcription 204", true, http.StatusNoContent, "application/json", ""},
+		{"speech html", false, http.StatusOK, "text/html", "", "<html>login</html>"},
+		{"speech json error", false, http.StatusOK, "application/json", "", `{"error":"provider url"}`},
+		{"speech text", false, http.StatusOK, "text/plain", "", "oops"},
+		{"speech 204", false, http.StatusNoContent, "audio/mpeg", "", ""},
+		{"speech 206", false, http.StatusPartialContent, "audio/mpeg", "", "part"},
+		{"speech gzip", false, http.StatusOK, "audio/mpeg", "gzip", "compressed"},
+		{"transcription html", true, http.StatusOK, "text/html", "", "<html>login</html>"},
+		{"transcription audio", true, http.StatusOK, "audio/mpeg", "", "bytes"},
+		{"transcription 204", true, http.StatusNoContent, "application/json", "", ""},
+		{"transcription gzip", true, http.StatusOK, "application/json", "gzip", "compressed"},
+		{"transcription deflate", true, http.StatusOK, "text/plain", "deflate", "compressed"},
+		{"transcription br", true, http.StatusOK, "application/json", "br", "compressed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.contentType != "" {
 					w.Header().Set("Content-Type", tc.contentType)
+				}
+				if tc.contentEncoding != "" {
+					w.Header().Set("Content-Encoding", tc.contentEncoding)
 				}
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
@@ -559,19 +567,22 @@ func TestAudioTimeoutAndCancellationAreClassified(t *testing.T) {
 }
 
 func TestTranscribeAcceptsTextualResponseTypes(t *testing.T) {
-	cases := []string{
-		"application/json",
-		"text/plain; charset=utf-8",
-		"text/vtt",
-		"text/srt",
-		"application/x-subrip",
-		"application/srt",
+	cases := []struct {
+		contentType string
+		body        string
+	}{
+		{"application/json", `{"text":"WEBVTT transcript"}`},
+		{"text/plain; charset=utf-8", "WEBVTT transcript"},
+		{"text/vtt", "WEBVTT transcript"},
+		{"text/srt", "WEBVTT transcript"},
+		{"application/x-subrip", "WEBVTT transcript"},
+		{"application/srt", "WEBVTT transcript"},
 	}
-	for _, contentType := range cases {
-		t.Run(contentType, func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.contentType, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", contentType)
-				_, _ = io.WriteString(w, "WEBVTT transcript")
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
 
@@ -582,14 +593,83 @@ func TestTranscribeAcceptsTextualResponseTypes(t *testing.T) {
 					File:  TranscriptionFile{FieldName: "file", Filename: "a.wav", ContentType: "audio/wav", Data: []byte("x")},
 				})
 			if err != nil {
-				t.Fatalf("Transcribe(%s): %v", contentType, err)
+				t.Fatalf("Transcribe(%s): %v", tc.contentType, err)
 			}
 			defer res.Body.Close()
 			body, _ := io.ReadAll(res.Body)
-			if res.ContentType != contentType || string(body) != "WEBVTT transcript" {
-				t.Errorf("content-type=%q body=%q", res.ContentType, body)
+			if res.ContentType != tc.contentType || string(body) != tc.body {
+				t.Errorf("content-type=%q body=%q, want %q", res.ContentType, body, tc.body)
 			}
 		})
+	}
+}
+
+func TestTranscribeValidatesJSONResponses(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"error object", `{"error":{"message":"provider secret http://internal"}}`, true},
+		{"empty error object", `{"error":{}}`, true},
+		{"error string", `{"error":"boom"}`, true},
+		{"invalid json", `not json`, true},
+		{"empty body", ``, true},
+		{"null json", `null`, true},
+		{"null error", `{"error":null,"text":"hello"}`, false},
+		{"normal transcript", `{"text":"ok"}`, false},
+		{"verbose json", `{"task":"transcribe","text":"ok","segments":[]}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+
+			reg := testRegistry()
+			res, err := reg.Transcribe(context.Background(), Provider{Kind: KindOpenAI, BaseURL: server.URL},
+				TranscriptionRequest{
+					Model: "whisper",
+					File:  TranscriptionFile{FieldName: "file", Filename: "a.wav", ContentType: "audio/wav", Data: []byte("x")},
+				})
+			if tc.wantErr {
+				var upstream *Error
+				if !errors.As(err, &upstream) || upstream.Kind != ErrorUpstream {
+					t.Fatalf("err = %v, want ErrorUpstream", err)
+				}
+				if strings.Contains(err.Error(), "provider secret") || strings.Contains(err.Error(), "http://internal") || strings.Contains(upstream.PublicMessage(), "provider secret") {
+					t.Errorf("error leaked provider content: %v / %s", err, upstream.PublicMessage())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Transcribe: %v", err)
+			}
+			defer res.Body.Close()
+			body, _ := io.ReadAll(res.Body)
+			if string(body) != tc.body || res.ContentType != "application/json" {
+				t.Errorf("content-type=%q body=%q, want the original %q", res.ContentType, body, tc.body)
+			}
+		})
+	}
+}
+
+func TestTranscribeJSONErrorEnvelopeClosesBody(t *testing.T) {
+	body := &trackingReadCloser{Reader: strings.NewReader(`{"error":{"message":"secret"}}`)}
+	response := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       body,
+	}
+	_, err := audioResponse(Provider{Kind: KindOpenAI}, "https://provider.example/v1/audio/transcriptions", response, isTranscriptionResponseType)
+	var upstream *Error
+	if !errors.As(err, &upstream) || upstream.Kind != ErrorUpstream {
+		t.Fatalf("err = %v, want ErrorUpstream", err)
+	}
+	if !body.closed {
+		t.Error("rejected JSON error envelope body was not closed")
 	}
 }
 
@@ -647,5 +727,92 @@ func TestTranscribeFilenameEscapesQuotesBackslashesAndLineBreaks(t *testing.T) {
 				t.Errorf("line-break payload injected a header: %q", body)
 			}
 		})
+	}
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	closed bool
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestAudioRejectsCompressedContentEncodingAndClosesBody(t *testing.T) {
+	cases := []struct {
+		name        string
+		accept      func(string) bool
+		contentType string
+		encoding    string
+	}{
+		{"speech gzip", isSpeechResponseType, "audio/mpeg", "gzip"},
+		{"speech deflate", isSpeechResponseType, "audio/wav", "deflate"},
+		{"speech br", isSpeechResponseType, "audio/ogg", "br"},
+		{"speech uppercase", isSpeechResponseType, "audio/mpeg", "GZIP"},
+		{"speech mixed tokens", isSpeechResponseType, "audio/mpeg", "identity, gzip"},
+		{"transcription gzip", isTranscriptionResponseType, "application/json", "gzip"},
+		{"transcription deflate", isTranscriptionResponseType, "text/plain", "deflate"},
+		{"transcription br", isTranscriptionResponseType, "text/vtt", "br"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &trackingReadCloser{Reader: strings.NewReader("compressed")}
+			response := &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Type":     {tc.contentType},
+					"Content-Encoding": {tc.encoding},
+				},
+				Body: body,
+			}
+			_, err := audioResponse(Provider{Kind: KindOpenAI}, "https://provider.example/v1/audio", response, tc.accept)
+			var upstream *Error
+			if !errors.As(err, &upstream) || upstream.Kind != ErrorUpstream {
+				t.Fatalf("err = %v, want an ErrorUpstream refusal", err)
+			}
+			if upstream.Status != http.StatusOK {
+				t.Errorf("Status = %d, want 200", upstream.Status)
+			}
+			if !body.closed {
+				t.Error("rejected compressed response body was not closed")
+			}
+			if strings.Contains(upstream.PublicMessage(), "gzip") || strings.Contains(upstream.PublicMessage(), "deflate") || strings.Contains(upstream.PublicMessage(), "compressed audio") {
+				t.Errorf("PublicMessage leaked response detail: %s", upstream.PublicMessage())
+			}
+		})
+	}
+}
+
+func TestAudioAcceptsIdentityContentEncoding(t *testing.T) {
+	for name, accept := range map[string]func(string) bool{
+		"speech":        isSpeechResponseType,
+		"transcription": isTranscriptionResponseType,
+	} {
+		for _, encoding := range []string{"", "identity", "  Identity  "} {
+			contentType, payload := "audio/mpeg", "bytes"
+			if name == "transcription" {
+				contentType, payload = "application/json", `{"text":"bytes"}`
+			}
+			body := &trackingReadCloser{Reader: strings.NewReader(payload)}
+			header := http.Header{"Content-Type": {contentType}}
+			if encoding != "" {
+				header.Set("Content-Encoding", encoding)
+			}
+			response := &http.Response{StatusCode: http.StatusOK, Header: header, Body: body}
+			res, err := audioResponse(Provider{Kind: KindOpenAI}, "https://provider.example/v1/audio", response, accept)
+			if err != nil {
+				t.Fatalf("%s encoding %q: %v", name, encoding, err)
+			}
+			got, readErr := io.ReadAll(res.Body)
+			if readErr != nil || string(got) != payload {
+				t.Errorf("%s encoding %q: body = %q, err %v, want %q", name, encoding, got, readErr, payload)
+			}
+			if name != "transcription" && body.closed {
+				t.Errorf("%s encoding %q: accepted streaming body was closed", name, encoding)
+			}
+			_ = res.Body.Close()
+		}
 	}
 }

@@ -584,6 +584,7 @@ func TestAudioRejectsProviderNonAudioSuccessfulBody(t *testing.T) {
 		{"speech html login page", "text/html", "<html>login https://internal.example</html>", false},
 		{"speech json error envelope", "application/json", `{"error":{"message":"secret https://internal.example"}}`, false},
 		{"transcription html login page", "text/html", "<html>login https://internal.example</html>", true},
+		{"transcription json error envelope", "application/json", `{"error":{"message":"upstream error http://provider.internal secret sk-mock-upstream-secret-123"}}`, true},
 	}
 	for _, tc := range cases {
 		fix.upstream.replyWithType(tc.contentType, tc.body)

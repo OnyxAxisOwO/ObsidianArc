@@ -22,7 +22,7 @@ curl https://ai.example.com/v1/audio/speech \
 
 除 `model` 外，请求中的字段原样转发给上游；`model` 始终替换为该模型的上游模型 ID。模型配置里的 `request_override` 会覆盖同名请求字段（设为 `null` 可删除字段），但不能覆盖 `model`。
 
-上游必须以 HTTP 200 且 `Content-Type` 为 `audio/*`（或 `application/octet-stream`）作答；符合时响应的 `Content-Type` 与上游一致（如 `audio/mpeg`、`audio/wav`）。其他 2xx 状态（如 204/206）或文本、HTML、JSON 等非音频内容会被视为上游错误并返回 502，不转发给调用方也不计费。
+上游必须以 HTTP 200 且 `Content-Type` 为 `audio/*`（或 `application/octet-stream`）作答；符合时响应的 `Content-Type` 与上游一致（如 `audio/mpeg`、`audio/wav`）。其他 2xx 状态（如 204/206）、文本、HTML、JSON 等非音频内容，以及非 `identity` 的 `Content-Encoding`（如 `gzip`/`deflate`/`br`）都会被拒绝并返回 502，不转发给调用方也不计费。
 
 ## 语音转文字
 
@@ -39,7 +39,7 @@ curl https://ai.example.com/v1/audio/transcriptions \
 
 请求体上限为 25 MiB，超出返回 413。只转发第一个 `file` 文件部分，多余的文件部分会被丢弃。解析后的上传文件与重建后的外发 multipart 各占一份内存，单请求持有量约为 2 × 25 MiB 上限；超过 1 MiB 的解析文件会先落临时文件，请求结束时清理。
 
-上游必须以 HTTP 200 且 `Content-Type` 为 `application/json`、`text/*`（`text/html` 除外，含 `text/plain`、`text/vtt`、`text/srt`）、`application/x-subrip` 或 `application/srt` 作答，响应体与 `Content-Type` 原样透传；其他 2xx 状态或 `text/html` 等内容返回 502。
+上游必须以 HTTP 200 且 `Content-Type` 为 `application/json`、`text/*`（`text/html` 除外，含 `text/plain`、`text/vtt`、`text/srt`）、`application/x-subrip` 或 `application/srt` 作答，响应体与 `Content-Type` 原样透传；其他 2xx 状态或 `text/html` 等内容返回 502。若 `application/json` 响应是非法 JSON，或是在 HTTP 200 下带有非空顶层 `error` 字段的错误包络，同样视为上游失败（返回 502 中性错误，不扣费、不泄露上游内容）。
 
 ## 用量与限制
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -1135,9 +1136,12 @@ func isTranscriptionResponseType(mediaType string) bool {
 
 // audioResponse keeps the provider's answer from being relayed and billed
 // without checking what it is: only HTTP 200 with the endpoint's expected media
-// type is an answer. Any other status is classified as an upstream failure, and
-// any other successful status or content type is an upstream error so the
-// caller gets a neutral envelope instead of provider content.
+// type, and only an identity content encoding, is an answer. The adapter asks
+// for identity and the transport does not decompress for it, so a compressed
+// body would reach the caller as unreadable bytes while its Content-Encoding is
+// dropped. Any other status is classified as an upstream failure, and any
+// other successful status, content type or encoding is an upstream error so
+// the caller gets a neutral envelope instead of provider content.
 func audioResponse(p Provider, endpoint string, response *http.Response, accept func(string) bool) (*AudioResponse, error) {
 	if response.StatusCode != http.StatusOK {
 		defer response.Body.Close()
@@ -1148,6 +1152,11 @@ func audioResponse(p Provider, endpoint string, response *http.Response, accept 
 		return nil, classifyHTTP(p, endpoint, response.StatusCode,
 			response.Header.Get("Retry-After"), readErrorBody(response), false)
 	}
+	if !identityEncodingOnly(response.Header) {
+		_ = response.Body.Close()
+		return nil, &Error{Kind: ErrorUpstream, Status: response.StatusCode,
+			Message: "The provider returned a compressed audio response this server will not accept."}
+	}
 	contentType := response.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil || !accept(mediaType) {
@@ -1155,7 +1164,57 @@ func audioResponse(p Provider, endpoint string, response *http.Response, accept 
 		return nil, &Error{Kind: ErrorUpstream, Status: response.StatusCode,
 			Message: fmt.Sprintf("The provider answered with an unexpected content type %q.", contentType)}
 	}
+	if mediaType == "application/json" {
+		payload, readErr := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if readErr != nil {
+			return nil, unreadable(readErr, "The provider returned a transcription response we could not read.")
+		}
+		if invalid := validateTranscriptionJSON(payload); invalid != nil {
+			return nil, invalid
+		}
+		// Re-wrap the bytes already read so callers still receive the provider's
+		// JSON verbatim (verbose_json and any future fields included).
+		response.Body = io.NopCloser(bytes.NewReader(payload))
+	}
 	return &AudioResponse{ContentType: contentType, Body: response.Body}, nil
+}
+
+// validateTranscriptionJSON treats a valid JSON object carrying a non-null
+// top-level error as an upstream failure: some compatible gateways answer 200
+// with an error envelope, and relaying it would leak provider diagnostics and
+// bill a failed transcription. A body that is not a JSON object despite an
+// application/json content type is unreadable rather than passed through.
+func validateTranscriptionJSON(payload []byte) *Error {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &object); err != nil || object == nil {
+		return &Error{Kind: ErrorUpstream, Message: "The provider returned a transcription response we could not read."}
+	}
+	if raw, present := object["error"]; present {
+		value := bytes.TrimSpace(raw)
+		if len(value) > 0 && !bytes.Equal(value, []byte("null")) {
+			return &Error{Kind: ErrorUpstream, Message: "The provider returned an error."}
+		}
+	}
+	return nil
+}
+
+// identityEncodingOnly reports whether Content-Encoding is absent or exactly
+// the single identity token, case-insensitively. A list such as "identity,
+// gzip" still carries a coding this server will not decode, so it is refused.
+func identityEncodingOnly(header http.Header) bool {
+	var encodings []string
+	for _, raw := range header.Values("Content-Encoding") {
+		for _, token := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(token); trimmed != "" {
+				encodings = append(encodings, strings.ToLower(trimmed))
+			}
+		}
+	}
+	if len(encodings) == 0 {
+		return true
+	}
+	return len(encodings) == 1 && encodings[0] == "identity"
 }
 
 // RFC 7578 expects the part's filename in a plain quoted parameter. mime.
