@@ -257,6 +257,10 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 		// reservation carries the moment it was charged and is given back
 		// there rather than wherever the answer happened to finish.
 		_, groupMult := quotaService.BillingFor(ctx, account)
+		// Settlement runs later with this same request context. Freeze the
+		// multiplier here so a group edit while the turn is in flight cannot
+		// make the charge disagree with the reservation.
+		quota.RememberGroupMultiplier(ctx, groupMult)
 		var (
 			tokens  int64
 			credits float64
@@ -356,7 +360,12 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 		if err := users.MarkActive(ctx, record.User.ID, record.FinishedAt.UnixMilli()); err != nil {
 			slog.ErrorContext(ctx, "could not record account activity", "error", err, "user", record.User.ID)
 		}
-		_, groupMult := quotaService.BillingFor(ctx, record.User)
+		// Prefer the multiplier frozen when this request was reserved; only
+		// direct callers without a request ledger fall back to the live row.
+		groupMult, frozen := quota.GroupMultiplier(ctx)
+		if !frozen {
+			_, groupMult = quotaService.BillingFor(ctx, record.User)
+		}
 		credits := record.Credits
 		costMicros := record.CostMicros
 		if record.Status == chat.StatusError && record.Usage.Total() == 0 && record.Credits == 0 {
