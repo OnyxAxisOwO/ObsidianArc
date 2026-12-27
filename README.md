@@ -181,7 +181,7 @@ Release images are available at `ghcr.io/onyxaxisowo/obsidianarc:latest` for Lin
 | 冷启动就绪时间 / Cold start | ~28 ms |
 | 空闲内存占用 / Idle RSS | ~16 MB |
 | 20 并发流式峰值 / Peak under 20 concurrency | ~54 MB 内存，11 个 OS 线程 |
-| 首次加载传输体积 / Wire payload | 打开对话界面：brotli 175.08 kB（154.47 kB JS + 20.61 kB CSS），gzip 207.63 kB。brotli 副本在构建时预压缩，gzip 由服务器在发送时压缩，首屏预算按 gzip 计。按需加载的 gzip 传输体积：中文词典 21.89 kB，后台中文词典 40.36 kB，管理后台 185.44 kB JS + 15.88 kB CSS，终端 8.06 kB JS + 1.67 kB CSS，官网首页 4.34 kB JS + 3.92 kB CSS，访客落地页 3.32 kB JS + 0.66 kB CSS，模型广场 4.46 kB JS + 1.26 kB CSS，账户菜单 1.77 kB JS + 0.81 kB CSS，文件夹管理 2.72 kB JS + 1.08 kB CSS，模型详情 1.67 kB JS + 0.55 kB CSS，公式渲染 4.38 kB JS，模型厂商标志 6.27 kB JS，第三方注册完善资料页 2.50 kB JS，图像实验室 5.87 kB JS。每个编入的插件另有一个独立分包，运行时安装的插件模块在启用后加载。 |
+| 首次加载传输体积 / Wire payload | 打开对话界面：brotli 175.02 kB（154.41 kB JS + 20.61 kB CSS），gzip 207.62 kB。brotli 副本在构建时预压缩，gzip 由服务器在发送时压缩，首屏预算按 gzip 计。按需加载的 gzip 传输体积：中文词典 21.89 kB，后台中文词典 40.36 kB，管理后台 185.45 kB JS + 15.88 kB CSS，终端 8.06 kB JS + 1.67 kB CSS，官网首页 4.34 kB JS + 3.92 kB CSS，访客落地页 3.32 kB JS + 0.66 kB CSS，模型广场 4.46 kB JS + 1.30 kB CSS，账户菜单 1.77 kB JS + 0.81 kB CSS，文件夹管理 2.72 kB JS + 1.08 kB CSS，模型详情 1.67 kB JS + 0.55 kB CSS，公式渲染 4.38 kB JS，模型厂商标志 6.27 kB JS，第三方注册完善资料页 2.50 kB JS，图像实验室 5.87 kB JS。每个编入的插件另有一个独立分包，运行时安装的插件模块在启用后加载。 |
 | 后台常驻协程 / Background goroutines | 3 个（请求日志写入、10 分钟清理、备份调度） |
 | Go 直接依赖 / Direct Go dependencies | 4 个（SQLite 驱动、pgx、x/crypto、wazero——插件包的沙箱） |
 | 前端运行时依赖 / Frontend runtime dependencies | 4 个（`vue`、`vue-router`、`@vueuse/core`、`lucide-vue-next`） |

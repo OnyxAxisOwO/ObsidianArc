@@ -207,6 +207,59 @@ describe('phone and state rules in the stylesheet source', () => {
     expect(overlay).toMatch(/(^|[;\s])mask-image:\s*none/);
   });
 
+  const modelSquareMotion = (source: string) => {
+    const clean = source.replace(/\/\*[\s\S]*?\*\//g, '');
+    const mediaMatch = /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*?\n\}/.exec(clean);
+    const flatBodies = (css: string, selector: string) =>
+      [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+        .filter((m) => m[1]!.split(',').some((part) => part.trim() === selector))
+        .map((m) => m[2]!);
+    const selectorsIn = (rules: Array<[string, string]>) =>
+      new Set(rules.flatMap(([s]) => s.split(',').map((part) => part.trim())));
+    const flatRules = (css: string): Array<[string, string]> =>
+      [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => [m[1]!.trim(), m[2]!]);
+    return { clean, mediaMatch, flatBodies, flatRules, selectorsIn };
+  };
+
+  it('stills every model square transition under reduced motion, after its base rules', () => {
+    const { clean, mediaMatch, flatBodies, flatRules, selectorsIn } = modelSquareMotion(sheet('_pricing.scss'));
+    expect(mediaMatch).not.toBeNull();
+    const mediaAt = mediaMatch!.index;
+    const reduced = mediaMatch![0]!;
+    const base = clean.slice(0, mediaAt) + clean.slice(mediaAt + reduced.length);
+
+    // Selectors come from the base rules alone, never from the media block's own `transition: none`.
+    const movers = new Set<string>();
+    for (const [selector, body] of flatRules(base)) {
+      const values = [...body.matchAll(/(?:^|[;\s])transition:\s*([^;]+)/g)].map((m) => m[1]!.trim());
+      if (!values.some((v) => v !== 'none')) continue;
+      for (const part of selector.split(',')) movers.add(part.trim());
+    }
+    expect(movers.size).toBeGreaterThanOrEqual(4);
+
+    // Equal specificity: the media block must follow the last base transition it turns off.
+    const lastBaseTransition = [...base.matchAll(/(?:^|[;\s])transition:\s*([^;]+)/g)]
+      .filter((m) => m[1]!.trim() !== 'none').at(-1)!.index!;
+    expect(mediaAt).toBeGreaterThan(lastBaseTransition);
+
+    const resetRules = flatRules(reduced);
+    const resetValues = resetRules.flatMap(([, body]) => [...body.matchAll(/(?:^|[;\s])transition:\s*([^;]+)/g)].map((m) => m[1]!.trim()));
+    expect(resetValues.length).toBeGreaterThan(0);
+    expect(resetValues.every((v) => v === 'none')).toBe(true);
+    expect([...selectorsIn(resetRules)].sort()).toEqual([...movers].sort());
+    for (const selector of movers) {
+      expect(flatBodies(reduced, selector).join('\n'), selector).toMatch(/transition:\s*none;/);
+    }
+  });
+
+  it('gives the model square copy button a comfortable touch target', () => {
+    const { clean, mediaMatch, flatBodies } = modelSquareMotion(sheet('_pricing.scss'));
+    const base = clean.slice(0, mediaMatch!.index) + clean.slice(mediaMatch!.index + mediaMatch![0].length);
+    const copy = flatBodies(base, '.oa-pricing .oa-pricing-copy').join('\n');
+    expect(copy).toMatch(/box-sizing:\s*border-box;/);
+    expect(copy).toMatch(/min-height:\s*32px;/);
+  });
+
   it('gives a closed side panel no transform override under reduced motion', () => {
     // On narrow screens a closed panel is parked off the right edge by its
     // transform. Zeroing that under reduced motion left it at the edge,

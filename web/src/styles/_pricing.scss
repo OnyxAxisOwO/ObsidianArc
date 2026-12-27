@@ -192,6 +192,8 @@
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+  box-sizing: border-box;
+  min-height: 32px;
   padding: 5px 9px;
   border: none;
   border-radius: 999px;
@@ -310,6 +312,18 @@
 
 .oa-pricing .oa-pricing-state p {
   margin: 0;
+}
+
+/* Same reset as the shared pill switches (_segment.scss): colour fades stop
+ * when the reader asks for reduced motion. Kept after every rule that sets
+ * a transition so the equal-specificity reset wins. */
+@media (prefers-reduced-motion: reduce) {
+  .oa-pricing .oa-pricing-link,
+  .oa-pricing .oa-pricing-btn,
+  .oa-pricing .oa-pricing-chip,
+  .oa-pricing .oa-pricing-copy {
+    transition: none;
+  }
 }
 
 @media (max-width: 640px) {
