@@ -73,3 +73,32 @@ func TestAudioCapabilitiesRoundTripAndDefault(t *testing.T) {
 		t.Errorf("ByID after update: tts=%v asr=%v, want asr only", again.SupportsTTS, again.SupportsASR)
 	}
 }
+
+// A model may serve either audio endpoint, both, or neither; callers read the
+// pair through the capability value without changing the stored JSON shape.
+func TestCapabilitiesAudioCapabilities(t *testing.T) {
+	cases := []struct {
+		name          string
+		capabilities  Capabilities
+		speech        bool
+		transcription bool
+	}{
+		{name: "neither", capabilities: Capabilities{}},
+		{name: "speech only", capabilities: Capabilities{SupportsTTS: true}, speech: true},
+		{name: "transcription only", capabilities: Capabilities{SupportsASR: true}, transcription: true},
+		{
+			name:          "both",
+			capabilities:  Capabilities{SupportsTTS: true, SupportsASR: true},
+			speech:        true,
+			transcription: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			speech, transcription := tc.capabilities.AudioCapabilities()
+			if speech != tc.speech || transcription != tc.transcription {
+				t.Fatalf("AudioCapabilities() = (%v, %v), want (%v, %v)", speech, transcription, tc.speech, tc.transcription)
+			}
+		})
+	}
+}
