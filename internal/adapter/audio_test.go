@@ -557,3 +557,95 @@ func TestAudioTimeoutAndCancellationAreClassified(t *testing.T) {
 		t.Errorf("cancelled err = %v, want cancelled classification", err)
 	}
 }
+
+func TestTranscribeAcceptsTextualResponseTypes(t *testing.T) {
+	cases := []string{
+		"application/json",
+		"text/plain; charset=utf-8",
+		"text/vtt",
+		"text/srt",
+		"application/x-subrip",
+		"application/srt",
+	}
+	for _, contentType := range cases {
+		t.Run(contentType, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", contentType)
+				_, _ = io.WriteString(w, "WEBVTT transcript")
+			}))
+			defer server.Close()
+
+			reg := testRegistry()
+			res, err := reg.Transcribe(context.Background(), Provider{Kind: KindOpenAI, BaseURL: server.URL},
+				TranscriptionRequest{
+					Model: "whisper",
+					File:  TranscriptionFile{FieldName: "file", Filename: "a.wav", ContentType: "audio/wav", Data: []byte("x")},
+				})
+			if err != nil {
+				t.Fatalf("Transcribe(%s): %v", contentType, err)
+			}
+			defer res.Body.Close()
+			body, _ := io.ReadAll(res.Body)
+			if res.ContentType != contentType || string(body) != "WEBVTT transcript" {
+				t.Errorf("content-type=%q body=%q", res.ContentType, body)
+			}
+		})
+	}
+}
+
+func TestTranscribeFilenameEscapesQuotesBackslashesAndLineBreaks(t *testing.T) {
+	stripLineBreaks := strings.NewReplacer("\r", "", "\n", "")
+	filenames := []string{
+		`a"b.c.wav`,
+		`a\b.wav`,
+		"会\"议\\w\r\nX: y",
+	}
+	for _, filename := range filenames {
+		t.Run(filename, func(t *testing.T) {
+			want := stripLineBreaks.Replace(filename)
+			var raw []byte
+			var parsed string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ = io.ReadAll(r.Body)
+				_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+				if err != nil {
+					http.Error(w, "bad content type", http.StatusBadRequest)
+					return
+				}
+				form, err := multipart.NewReader(bytes.NewReader(raw), params["boundary"]).ReadForm(1 << 20)
+				if err != nil {
+					http.Error(w, "bad form", http.StatusBadRequest)
+					return
+				}
+				defer form.RemoveAll()
+				if files := form.File["file"]; len(files) == 1 {
+					parsed = files[0].Filename
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"text":"ok"}`)
+			}))
+			defer server.Close()
+
+			reg := testRegistry()
+			res, err := reg.Transcribe(context.Background(), Provider{Kind: KindOpenAI, BaseURL: server.URL},
+				TranscriptionRequest{
+					Model: "whisper",
+					File:  TranscriptionFile{FieldName: "file", Filename: filename, ContentType: "audio/wav", Data: []byte("x")},
+				})
+			if err != nil {
+				t.Fatalf("Transcribe: %v", err)
+			}
+			_ = res.Body.Close()
+			if parsed != want {
+				t.Errorf("parsed filename = %q, want %q", parsed, want)
+			}
+			body := string(raw)
+			if strings.Count(body, "filename=") != 1 {
+				t.Errorf("expected exactly one filename parameter, raw body: %q", body)
+			}
+			if strings.Contains(body, "\r\nX: y") || strings.Contains(body, "\nX: y") {
+				t.Errorf("line-break payload injected a header: %q", body)
+			}
+		})
+	}
+}

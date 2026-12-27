@@ -1123,10 +1123,14 @@ func isSpeechResponseType(mediaType string) bool {
 	return strings.HasPrefix(mediaType, "audio/") || mediaType == "application/octet-stream"
 }
 
-// isTranscriptionResponseType accepts the JSON document or plain-text
-// transcript OpenAI's transcription endpoint returns.
+// isTranscriptionResponseType accepts JSON and the textual transcript formats
+// OpenAI's transcription endpoint can return (plain text, SRT and VTT labels),
+// while still refusing HTML pages and non-text bodies.
 func isTranscriptionResponseType(mediaType string) bool {
-	return mediaType == "application/json" || mediaType == "text/plain"
+	if mediaType == "application/json" || mediaType == "application/x-subrip" || mediaType == "application/srt" {
+		return true
+	}
+	return strings.HasPrefix(mediaType, "text/") && mediaType != "text/html"
 }
 
 // audioResponse keeps the provider's answer from being relayed and billed

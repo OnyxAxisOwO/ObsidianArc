@@ -225,17 +225,18 @@ func TestTranscriptionsForwardMultipartAndPassThrough(t *testing.T) {
 func TestTranscriptionsPassThroughPlainText(t *testing.T) {
 	fix := newFixture(t)
 	asr := audioModel(t, fix, "whisper-upstream", false, true)
-	fix.upstream.replyWithType("text/plain; charset=utf-8", "hello world")
-
-	w := postTranscription(t, fix, fix.token, asr.DisplayName, "", []byte("audio"), "a.wav", "audio/wav")
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
-	}
-	if got := w.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
-		t.Errorf("Content-Type = %q, want text/plain; charset=utf-8", got)
-	}
-	if w.Body.String() != "hello world" {
-		t.Errorf("body = %q, want hello world", w.Body.String())
+	for _, contentType := range []string{"text/plain; charset=utf-8", "text/vtt", "text/srt", "application/x-subrip", "application/srt"} {
+		fix.upstream.replyWithType(contentType, "hello world")
+		w := postTranscription(t, fix, fix.token, asr.DisplayName, "", []byte("audio"), "a.wav", "audio/wav")
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200: %s", contentType, w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("Content-Type"); got != contentType {
+			t.Errorf("Content-Type = %q, want %q", got, contentType)
+		}
+		if w.Body.String() != "hello world" {
+			t.Errorf("%s: body = %q, want hello world", contentType, w.Body.String())
+		}
 	}
 }
 
