@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -52,8 +53,13 @@ func TestPricingSettingsAreWritableAndPublishedInSite(t *testing.T) {
 }
 func pricingProvider(t *testing.T, in *instance, admin *session, name, baseURL, apiKey string) string {
 	t.Helper()
+	return pricingProviderKind(t, in, admin, name, "openai", baseURL, apiKey)
+}
+
+func pricingProviderKind(t *testing.T, in *instance, admin *session, name, kind, baseURL, apiKey string) string {
+	t.Helper()
 	res := in.do(http.MethodPost, "/api/admin/providers", map[string]any{
-		"name": name, "kind": "openai", "base_url": baseURL, "api_key": apiKey,
+		"name": name, "kind": kind, "base_url": baseURL, "api_key": apiKey,
 	}, admin)
 	if res.Code != http.StatusCreated {
 		t.Fatalf("create provider %s: %d %s", name, res.Code, res.Body.String())
@@ -78,6 +84,17 @@ func squareModelNamed(t *testing.T, square model.SquareResponse, apiName string)
 		}
 	}
 	t.Fatalf("model %q missing from %+v", apiName, square.Models)
+	return model.SquareModel{}
+}
+
+func squareModelByDisplay(t *testing.T, square model.SquareResponse, displayName string) model.SquareModel {
+	t.Helper()
+	for _, entry := range square.Models {
+		if entry.DisplayName == displayName {
+			return entry
+		}
+	}
+	t.Fatalf("model %q missing from %+v", displayName, square.Models)
 	return model.SquareModel{}
 }
 
@@ -237,6 +254,9 @@ func TestPricingEndpointAccessMatrix(t *testing.T) {
 		if res.Code != http.StatusNotFound {
 			t.Fatalf("%s with square disabled: %d %s, want 404", name, res.Code, res.Body.String())
 		}
+		if failure := decode[struct{ Error struct{ Code string } }](t, res); failure.Error.Code != "pricing_disabled" {
+			t.Fatalf("%s with square disabled code = %q, want pricing_disabled", name, failure.Error.Code)
+		}
 	}
 
 	// Re-enabled with public on again: anonymous reads it once more.
@@ -268,6 +288,14 @@ func TestPricingEndpointUsesSignedInGroupMultiplierAndVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unrelatedGroup, err := groups.Create(ctx, nil, group.CreateInput{
+		Name: "Unrelated", BillingMultiplier: 0.5, AllowAllModels: false,
+		APIAccess: true, AllowStats: true, AllowDeleteConversations: true, AllowTerminal: true, ShowExpiry: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unrelatedGroup
 	// Stored rows from before the clamp can carry a non-positive multiplier;
 	// billing treats them as 1x and so must the square.
 	if _, err := in.db.Exec(ctx, "UPDATE user_groups SET billing_multiplier = ? WHERE id = ?", 0, zeroGroup.ID); err != nil {
@@ -302,10 +330,11 @@ func TestPricingEndpointUsesSignedInGroupMultiplierAndVisibility(t *testing.T) {
 	pricingModel(t, in, admin, map[string]any{
 		"provider_id": providerID, "model_id": "upstream-shared", "api_name": "shared",
 		"enabled": true, "pricing_mode": "per_million", "input_price_per_m": 4, "output_price_per_m": 8,
-		"group_grants": grants([2]string{defaultGroup.ID, "use"}, [2]string{slowGroup.ID, "use"}),
+		"group_grants": grants([2]string{defaultGroup.ID, "use"}, [2]string{slowGroup.ID, "use"}, [2]string{zeroGroup.ID, "use"}),
 	})
 	pricingModel(t, in, admin, map[string]any{
 		"provider_id": providerID, "model_id": "upstream-view", "api_name": "slow-view",
+		"display_name": "Slow View",
 		"enabled":      true,
 		"group_grants": grants([2]string{defaultGroup.ID, "use"}, [2]string{slowGroup.ID, "view"}),
 	})
@@ -343,13 +372,22 @@ func TestPricingEndpointUsesSignedInGroupMultiplierAndVisibility(t *testing.T) {
 	if multipliers["Slow"] != 0.25 || multipliers["ZeroMult"] != 1 || multipliers["Default"] != 1 {
 		t.Fatalf("group multipliers = %+v", multipliers)
 	}
+	if _, ok := multipliers["Unrelated"]; ok {
+		t.Fatalf("unrelated group was published: %+v", multipliers)
+	}
 	shared := squareModelNamed(t, slowSquare, "shared")
 	if !shared.Usable {
 		t.Fatalf("shared model not usable: %+v", shared)
 	}
-	viewOnly := squareModelNamed(t, slowSquare, "slow-view")
+	viewOnly := squareModelByDisplay(t, slowSquare, "Slow View")
 	if viewOnly.Usable {
 		t.Fatalf("view-only model reported usable: %+v", viewOnly)
+	}
+	if viewOnly.APIName != "" {
+		t.Fatalf("view-only row exposes a copyable api_name %q: %+v", viewOnly.APIName, viewOnly)
+	}
+	if viewOnly.Pricing.Mode != model.PricingLegacy || viewOnly.Pricing.Legacy == nil {
+		t.Fatalf("view-only row lost its pricing: %+v", viewOnly.Pricing)
 	}
 	for _, entry := range slowSquare.Models {
 		if entry.APIName == "private" {
@@ -357,10 +395,30 @@ func TestPricingEndpointUsesSignedInGroupMultiplierAndVisibility(t *testing.T) {
 		}
 	}
 	// The usable row keeps the bare upstream id; counting the view-only row as
-	// a claim would have qualified it with a row-id tail.
+	// a claim would have qualified it with a row-id tail. Every usable row has
+	// a unique copyable ref and view-only rows have none.
 	primary := squareModelNamed(t, slowSquare, "shared-upstream")
 	if !primary.Usable {
 		t.Fatalf("usable shared-upstream row = %+v", primary)
+	}
+	copyable := map[string]bool{}
+	for _, entry := range slowSquare.Models {
+		if !entry.Usable {
+			if entry.APIName != "" {
+				t.Fatalf("view-only row exposes api_name %q: %+v", entry.APIName, entry)
+			}
+			continue
+		}
+		if entry.APIName == "" {
+			t.Fatalf("usable row lacks api_name: %+v", entry)
+		}
+		if copyable[entry.APIName] {
+			t.Fatalf("duplicate copyable api_name %q", entry.APIName)
+		}
+		copyable[entry.APIName] = true
+	}
+	if got := strings.Count(slowRes.Body.String(), `"api_name":"shared-upstream"`); got != 1 {
+		t.Fatalf("body advertises shared-upstream %d times, want only the usable row: %s", got, slowRes.Body.String())
 	}
 
 	zeroRes := in.do(http.MethodGet, "/api/pricing", nil, zero)
@@ -370,5 +428,256 @@ func TestPricingEndpointUsesSignedInGroupMultiplierAndVisibility(t *testing.T) {
 	zeroSquare := decode[model.SquareResponse](t, zeroRes)
 	if zeroSquare.CurrentGroup == nil || zeroSquare.CurrentGroup.Name != "ZeroMult" || zeroSquare.CurrentGroup.BillingMultiplier != 1 {
 		t.Fatalf("zero multiplier current group = %+v", zeroSquare.CurrentGroup)
+	}
+}
+
+// Policy: an unaliased model's public identity falls back to its upstream
+// model id, matching /api/models and /v1/models. Operators who want the
+// upstream id private set api_name (and display_name). Providers and their
+// addresses or credentials are never part of the square DTO.
+func TestPricingEndpointUnaliasedModelFallsBackToModelIDAsPublicIdentity(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	const (
+		providerName = "SecretUpstreamCorp"
+		baseURL      = "https://secret-upstream.example.invalid/v1"
+		apiKey       = "sk-very-secret-key-9876"
+	)
+	providerID := pricingProvider(t, in, admin, providerName, baseURL, apiKey)
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "vendor/public-model-id",
+		"display_name": "Friendly Display", "enabled": true,
+	})
+
+	res := in.do(http.MethodGet, "/api/pricing", nil, nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("anonymous pricing: %d %s", res.Code, res.Body.String())
+	}
+	square := decode[model.SquareResponse](t, res)
+	entry := squareModelNamed(t, square, "vendor/public-model-id")
+	if entry.DisplayName != "Friendly Display" || !entry.Usable {
+		t.Fatalf("unaliased model = %+v", entry)
+	}
+	body := res.Body.String()
+	for _, secret := range []string{
+		providerName, baseURL, apiKey, providerID,
+		"\"provider_id\"", "\"provider_name\"", "\"provider_kind\"", "\"base_url\"", "\"model_id\"", "\"route_to_id\"",
+	} {
+		if strings.Contains(body, secret) {
+			t.Errorf("public pricing body leaks %q: %s", secret, body)
+		}
+	}
+}
+
+func TestPricingEndpointAnonymousHonoursDefaultGroupVisibility(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	ctx := context.Background()
+	groups := group.NewStore(in.db)
+	defaultGroup, err := groups.Default(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowAll := false
+	if _, err := groups.Update(ctx, nil, defaultGroup.ID, group.Update{AllowAllModels: &allowAll}); err != nil {
+		t.Fatal(err)
+	}
+	other, err := groups.Create(ctx, nil, group.CreateInput{
+		Name: "Other", BillingMultiplier: 0.5, AllowAllModels: false,
+		APIAccess: true, AllowStats: true, AllowDeleteConversations: true, AllowTerminal: true, ShowExpiry: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	providerID := pricingProvider(t, in, admin, "Upstream", "https://api.example.com/v1", "sk-key-0123")
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "granted-use", "api_name": "visible-use",
+		"display_name": "Visible Use", "enabled": true,
+		"group_grants": []map[string]string{{"group_id": defaultGroup.ID, "access": "use"}},
+	})
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "granted-view", "api_name": "view-name",
+		"display_name": "Visible View", "enabled": true,
+		"group_grants": []map[string]string{{"group_id": defaultGroup.ID, "access": "view"}},
+	})
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "denied", "api_name": "denied",
+		"display_name": "Denied", "enabled": true,
+		"group_grants": []map[string]string{{"group_id": other.ID, "access": "use"}},
+	})
+
+	res := in.do(http.MethodGet, "/api/pricing", nil, nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("anonymous pricing: %d %s", res.Code, res.Body.String())
+	}
+	square := decode[model.SquareResponse](t, res)
+	if len(square.Models) != 2 {
+		t.Fatalf("anonymous models = %+v, want only the default group's two granted rows", square.Models)
+	}
+	usable := squareModelNamed(t, square, "visible-use")
+	if !usable.Usable {
+		t.Fatalf("granted use row = %+v", usable)
+	}
+	view := squareModelByDisplay(t, square, "Visible View")
+	if view.Usable || view.APIName != "" {
+		t.Fatalf("granted view row = %+v, want usable=false and no copyable ref", view)
+	}
+	for _, entry := range square.Models {
+		if entry.DisplayName == "Denied" {
+			t.Fatal("a model the default group has no grant for appeared anonymously")
+		}
+	}
+	names := make([]string, 0, len(square.Groups))
+	for _, g := range square.Groups {
+		names = append(names, g.Name)
+	}
+	if len(names) != 1 || names[0] != "Default" {
+		t.Fatalf("anonymous groups = %+v, want only Default (Other's grant is on a hidden model)", square.Groups)
+	}
+}
+
+func TestPricingEndpointOmitsUnrelatedGroupsForAnonymous(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	ctx := context.Background()
+	groups := group.NewStore(in.db)
+	defaultGroup, err := groups.Default(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createGroup := func(name string, multiplier float64) group.Group {
+		t.Helper()
+		created, err := groups.Create(ctx, nil, group.CreateInput{
+			Name: name, BillingMultiplier: multiplier, AllowAllModels: false,
+			APIAccess: true, AllowStats: true, AllowDeleteConversations: true, AllowTerminal: true, ShowExpiry: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created
+	}
+	slow := createGroup("Slow", 0.25)
+	hiddenGroup := createGroup("HiddenGroup", 0.75)
+	createGroup("Unrelated", 0.5)
+
+	providerID := pricingProvider(t, in, admin, "Upstream", "https://api.example.com/v1", "sk-key-0123")
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "shared", "api_name": "shared",
+		"display_name": "Shared", "enabled": true,
+		"group_grants": []map[string]string{
+			{"group_id": defaultGroup.ID, "access": "use"},
+			{"group_id": slow.ID, "access": "use"},
+		},
+	})
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "visible-2", "api_name": "visible-2",
+		"display_name": "Visible Two", "enabled": true,
+		"group_grants": []map[string]string{{"group_id": defaultGroup.ID, "access": "use"}},
+	})
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "hidden-one", "api_name": "hidden-one",
+		"display_name": "Hidden One", "enabled": true, "hidden": true,
+		"group_grants": []map[string]string{
+			{"group_id": defaultGroup.ID, "access": "use"},
+			{"group_id": hiddenGroup.ID, "access": "use"},
+		},
+	})
+
+	res := in.do(http.MethodGet, "/api/pricing", nil, nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("anonymous pricing: %d %s", res.Code, res.Body.String())
+	}
+	square := decode[model.SquareResponse](t, res)
+	if len(square.Models) != 2 {
+		t.Fatalf("anonymous models = %+v, want shared and visible-2", square.Models)
+	}
+	got := map[string]float64{}
+	for _, g := range square.Groups {
+		got[g.Name] = g.BillingMultiplier
+	}
+	if len(got) != 2 || got["Default"] != 1 || got["Slow"] != 0.25 {
+		t.Fatalf("anonymous groups = %+v, want only Default and Slow", square.Groups)
+	}
+	for _, name := range []string{"Unrelated", "HiddenGroup"} {
+		if _, ok := got[name]; ok {
+			t.Fatalf("unrelated group %q was published: %+v", name, square.Groups)
+		}
+	}
+}
+
+func TestPricingEndpointExposesResolvedPricingTiers(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	providerID := pricingProvider(t, in, admin, "Upstream", "https://api.example.com/v1", "sk-key-0123")
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "tiered-upstream", "api_name": "tiered-public",
+		"display_name": "Tiered", "enabled": true,
+		"pricing_mode": "per_million", "input_price_per_m": 10, "output_price_per_m": 20,
+		"thinking_price_per_m": -1, "cache_read_price_per_m": -1,
+		"cache_write_price_per_m": -1, "cache_write_1h_price_per_m": -1,
+		"request_price": 0.5, "price_multiplier": 0.5, "pricing_tier_mode": "flat",
+		"pricing_tiers": []map[string]any{
+			{
+				"up_to_tokens": 200000, "input_price_per_m": 10, "output_price_per_m": 20,
+				"thinking_price_per_m": -1, "cache_read_price_per_m": -1,
+				"cache_write_price_per_m": -1, "cache_write_1h_price_per_m": -1, "multiplier": 1,
+			},
+			{
+				"up_to_tokens": 0, "input_price_per_m": 2, "output_price_per_m": 4,
+				"thinking_price_per_m": -1, "cache_read_price_per_m": -1,
+				"cache_write_price_per_m": -1, "cache_write_1h_price_per_m": -1, "multiplier": 0.25,
+			},
+		},
+	})
+	res := in.do(http.MethodGet, "/api/pricing", nil, nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("anonymous pricing: %d %s", res.Code, res.Body.String())
+	}
+	entry := squareModelNamed(t, decode[model.SquareResponse](t, res), "tiered-public")
+	if !entry.Pricing.Tiered || entry.Pricing.TierMode != model.TierModeFlat {
+		t.Fatalf("tier flags = %v / %q", entry.Pricing.Tiered, entry.Pricing.TierMode)
+	}
+	wantTiers := []model.PricingQuoteTier{
+		{
+			UpToTokens:     200000,
+			InputPricePerM: 5, OutputPricePerM: 10, ThinkingPricePerM: 10,
+			CacheReadPricePerM: 5, CacheWritePricePerM: 5, CacheWrite1hPricePerM: 5,
+			RequestPrice: 0.25, Multiplier: 0.5,
+		},
+		{
+			UpToTokens:     0,
+			InputPricePerM: 0.25, OutputPricePerM: 0.5, ThinkingPricePerM: 0.5,
+			CacheReadPricePerM: 0.25, CacheWritePricePerM: 0.25, CacheWrite1hPricePerM: 0.25,
+			RequestPrice: 0.0625, Multiplier: 0.125,
+		},
+	}
+	if !reflect.DeepEqual(entry.Pricing.Tiers, wantTiers) {
+		t.Fatalf("tiers = %+v, want %+v", entry.Pricing.Tiers, wantTiers)
+	}
+	if entry.Pricing.PerMillion == nil || entry.Pricing.PerMillion.InputPerM != 5 || entry.Pricing.PerMillion.OutputPerM != 10 {
+		t.Fatalf("scalar first-bracket rates = %+v in %+v", entry.Pricing.PerMillion, entry.Pricing)
+	}
+}
+
+func TestPricingEndpointImageEndpointsRequireOpenAIProvider(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	providerID := pricingProviderKind(t, in, admin, "Claude", "anthropic", "https://api.anthropic.com", "sk-ant-key-0123")
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "claude-image", "api_name": "claude-image",
+		"display_name": "Claude Image", "enabled": true, "supports_image_gen": true,
+	})
+	res := in.do(http.MethodGet, "/api/pricing", nil, nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("anonymous pricing: %d %s", res.Code, res.Body.String())
+	}
+	entry := squareModelNamed(t, decode[model.SquareResponse](t, res), "claude-image")
+	if !entry.SupportsImageGen {
+		t.Fatalf("image capability missing: %+v", entry)
+	}
+	want := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
+	if !reflect.DeepEqual(entry.Endpoints, want) {
+		t.Fatalf("anthropic image endpoints = %v, want %v", entry.Endpoints, want)
 	}
 }

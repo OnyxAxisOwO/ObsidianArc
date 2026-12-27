@@ -4,6 +4,8 @@ import (
 	"math"
 	"reflect"
 	"testing"
+
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/adapter"
 )
 
 func TestPricingQuotePerMillionResolvesInheritedRatesAndMultipliers(t *testing.T) {
@@ -33,8 +35,8 @@ func TestPricingQuotePerMillionResolvesInheritedRatesAndMultipliers(t *testing.T
 	if *quote.PerMillion != want {
 		t.Fatalf("quote = %+v, want %+v", *quote.PerMillion, want)
 	}
-	if quote.Tiered {
-		t.Fatal("non-tiered model reported as tiered")
+	if quote.Tiered || len(quote.Tiers) != 0 {
+		t.Fatalf("non-tiered model reported tiers: %+v", quote)
 	}
 }
 
@@ -63,10 +65,10 @@ func TestPricingQuotePerMillionUsesExplicitRatesAndFirstTier(t *testing.T) {
 	if !quote.Tiered || quote.TierMode != TierModeProgressive {
 		t.Fatalf("tier flags = %v / %q, want true / progressive", quote.Tiered, quote.TierMode)
 	}
-	// The first bracket is what a small request pays: its input and output
-	// replace the base rates, its own multiplier and the model's multiplier
-	// apply, while explicit model rates for thinking and caches win over the
-	// tier's inherit markers, exactly as CalculateCost settles them.
+	// The scalar per_million fields remain the first bracket for older
+	// readers: its input and output replace the base rates, its own multiplier
+	// and the model's multiplier apply, while explicit model rates for
+	// thinking and caches win over the tier's inherit markers.
 	want := PricingQuotePerMillion{
 		InputPerM: 5, OutputPerM: 8, ThinkingPerM: 30,
 		CacheReadPerM: 1, CacheWritePerM: 2, CacheWrite1hPerM: 3,
@@ -74,6 +76,117 @@ func TestPricingQuotePerMillionUsesExplicitRatesAndFirstTier(t *testing.T) {
 	}
 	if *quote.PerMillion != want {
 		t.Fatalf("quote = %+v, want %+v", *quote.PerMillion, want)
+	}
+	if len(quote.Tiers) != 2 {
+		t.Fatalf("tiers = %+v, want 2 resolved brackets", quote.Tiers)
+	}
+	wantTiers := []PricingQuoteTier{
+		{
+			UpToTokens:     32000,
+			InputPricePerM: 5, OutputPricePerM: 8, ThinkingPricePerM: 30,
+			CacheReadPricePerM: 1, CacheWritePricePerM: 2, CacheWrite1hPricePerM: 3,
+			RequestPrice: 0, Multiplier: 1,
+		},
+		{
+			UpToTokens:     0,
+			InputPricePerM: 15, OutputPricePerM: 20, ThinkingPricePerM: 15,
+			CacheReadPricePerM: 0.5, CacheWritePricePerM: 1, CacheWrite1hPricePerM: 1.5,
+			RequestPrice: 0, Multiplier: 0.5,
+		},
+	}
+	if !reflect.DeepEqual(quote.Tiers, wantTiers) {
+		t.Fatalf("tiers = %+v, want %+v", quote.Tiers, wantTiers)
+	}
+}
+
+func TestPricingQuoteTiersResolveEveryBracketWithInheritanceAndDecliningMultiplier(t *testing.T) {
+	model := Model{
+		Pricing: Pricing{
+			PricingMode:           PricingPerMillion,
+			InputPricePerM:        10,
+			OutputPricePerM:       20,
+			ThinkingPricePerM:     -1,
+			CacheReadPricePerM:    -1,
+			CacheWritePricePerM:   -1,
+			CacheWrite1hPricePerM: -1,
+			RequestPrice:          0.5,
+			PriceMultiplier:       0.5,
+			PricingTierMode:       TierModeFlat,
+			PricingTiers: []PricingTier{
+				{UpToTokens: 200000, InputPricePerM: 10, OutputPricePerM: 20, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1, Multiplier: 1},
+				{UpToTokens: 0, InputPricePerM: 2, OutputPricePerM: 4, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1, Multiplier: 0.25},
+			},
+		},
+	}
+	quote := quotePricing(model)
+	if !quote.Tiered || quote.TierMode != TierModeFlat {
+		t.Fatalf("tier flags = %v / %q, want true / flat", quote.Tiered, quote.TierMode)
+	}
+	want := []PricingQuoteTier{
+		{
+			UpToTokens:     200000,
+			InputPricePerM: 5, OutputPricePerM: 10, ThinkingPricePerM: 10,
+			CacheReadPricePerM: 5, CacheWritePricePerM: 5, CacheWrite1hPricePerM: 5,
+			RequestPrice: 0.25, Multiplier: 0.5,
+		},
+		{
+			UpToTokens:     0,
+			InputPricePerM: 0.25, OutputPricePerM: 0.5, ThinkingPricePerM: 0.5,
+			CacheReadPricePerM: 0.25, CacheWritePricePerM: 0.25, CacheWrite1hPricePerM: 0.25,
+			RequestPrice: 0.0625, Multiplier: 0.125,
+		},
+	}
+	if !reflect.DeepEqual(quote.Tiers, want) {
+		t.Fatalf("tiers = %+v, want %+v", quote.Tiers, want)
+	}
+}
+
+func TestPricingQuoteProgressiveTiersMatchCalculateCost(t *testing.T) {
+	model := Model{
+		Pricing: Pricing{
+			PricingMode:           PricingPerMillion,
+			InputPricePerM:        10,
+			OutputPricePerM:       20,
+			ThinkingPricePerM:     -1,
+			CacheReadPricePerM:    -1,
+			CacheWritePricePerM:   -1,
+			CacheWrite1hPricePerM: -1,
+			PriceMultiplier:       1,
+			PricingTierMode:       TierModeProgressive,
+			PricingTiers: []PricingTier{
+				{UpToTokens: 100000, InputPricePerM: 1, OutputPricePerM: 4, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1},
+				{UpToTokens: 0, InputPricePerM: 3, OutputPricePerM: 12, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1},
+			},
+		},
+	}
+	quote := quotePricing(model)
+	wantTiers := []PricingQuoteTier{
+		{
+			UpToTokens:     100000,
+			InputPricePerM: 1, OutputPricePerM: 4, ThinkingPricePerM: 4,
+			CacheReadPricePerM: 1, CacheWritePricePerM: 1, CacheWrite1hPricePerM: 1,
+			RequestPrice: 0, Multiplier: 1,
+		},
+		{
+			UpToTokens:     0,
+			InputPricePerM: 3, OutputPricePerM: 12, ThinkingPricePerM: 12,
+			CacheReadPricePerM: 3, CacheWritePricePerM: 3, CacheWrite1hPricePerM: 3,
+			RequestPrice: 0, Multiplier: 1,
+		},
+	}
+	if !reflect.DeepEqual(quote.Tiers, wantTiers) {
+		t.Fatalf("tiers = %+v, want %+v", quote.Tiers, wantTiers)
+	}
+
+	// The brackets must be the ones CalculateCost actually charges: a request
+	// crossing the boundary pays bracket 0 for the first 100k input tokens,
+	// bracket 1 for the remainder, and bracket 1's output rate for output.
+	cost := model.CalculateCost(adapter.Usage{InputTokens: 150000, OutputTokens: 10}, 1)
+	expected := 100000.0/1_000_000*quote.Tiers[0].InputPricePerM +
+		50000.0/1_000_000*quote.Tiers[1].InputPricePerM +
+		10.0/1_000_000*quote.Tiers[1].OutputPricePerM
+	if math.Abs(cost.Credits-expected) > 1e-12 {
+		t.Fatalf("CalculateCost = %v, bracket table implies %v", cost.Credits, expected)
 	}
 }
 
@@ -85,7 +198,7 @@ func TestPricingQuoteLegacyPreservesWeightsAndNeverZeroesNonZeroRates(t *testing
 		Pricing: Pricing{PricingMode: PricingLegacy, PriceMultiplier: 0},
 	}
 	quote := quotePricing(model)
-	if quote.Mode != PricingLegacy || quote.Legacy == nil || quote.PerMillion != nil {
+	if quote.Mode != PricingLegacy || quote.Legacy == nil || quote.PerMillion != nil || len(quote.Tiers) != 0 {
 		t.Fatalf("quote = %+v, want a legacy quote", quote)
 	}
 	want := PricingQuoteLegacy{Request: 0.5, InputPer1k: 0.002, OutputPer1k: 0.006, ReasoningPer1k: 0.004}
@@ -115,15 +228,59 @@ func TestEffectiveGroupMultiplierMirrorsBilling(t *testing.T) {
 	}
 }
 
-func TestSquareEndpointsFollowCapabilities(t *testing.T) {
+func TestSquareModelPublicIdentityAndViewOnlyCopyableRef(t *testing.T) {
+	const rowID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	// An unaliased model's public identity falls back to its upstream model
+	// id, matching /api/models and /v1/models; operators set api_name to keep
+	// the upstream id private.
+	unaliased := toSquareModel(Model{
+		ID: rowID, ModelID: "vendor/upstream-model", DisplayName: "Friendly", Usable: true,
+	}, 1)
+	if unaliased.APIName != "vendor/upstream-model" {
+		t.Fatalf("unaliased api_name = %q, want the model id fallback", unaliased.APIName)
+	}
+	aliased := toSquareModel(Model{
+		ID: rowID, ModelID: "vendor/upstream-model", APIName: "public-alias", DisplayName: "Friendly", Usable: true,
+	}, 1)
+	if aliased.APIName != "public-alias" {
+		t.Fatalf("aliased api_name = %q, want public-alias", aliased.APIName)
+	}
+	// A view-only row keeps its display details and pricing, but gets no
+	// copyable API ref that could collide with or resolve to a usable row.
+	viewOnly := toSquareModel(Model{
+		ID: rowID, ModelID: "vendor/upstream-model", DisplayName: "View Only",
+		Description: "Visible without use permission", Usable: false,
+		Pricing: Pricing{PricingMode: PricingLegacy},
+	}, 1)
+	if viewOnly.APIName != "" {
+		t.Fatalf("view-only api_name = %q, want empty", viewOnly.APIName)
+	}
+	if viewOnly.DisplayName != "View Only" || viewOnly.Description != "Visible without use permission" || viewOnly.Usable {
+		t.Fatalf("view-only row lost its display fields: %+v", viewOnly)
+	}
+}
+
+func TestSquareEndpointsFollowCapabilitiesAndProviderKind(t *testing.T) {
 	chat := squareEndpoints(Model{})
 	wantChat := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
 	if !reflect.DeepEqual(chat, wantChat) {
 		t.Fatalf("chat endpoints = %v, want %v", chat, wantChat)
 	}
-	image := squareEndpoints(Model{Capabilities: Capabilities{SupportsImageGen: true}})
+	openAI := squareEndpoints(Model{
+		ProviderKind: adapter.KindOpenAI,
+		Capabilities: Capabilities{SupportsImageGen: true},
+	})
 	wantImage := append(append([]string{}, wantChat...), "/v1/images/generations", "/v1/images/edits")
-	if !reflect.DeepEqual(image, wantImage) {
-		t.Fatalf("image endpoints = %v, want %v", image, wantImage)
+	if !reflect.DeepEqual(openAI, wantImage) {
+		t.Fatalf("openai image endpoints = %v, want %v", openAI, wantImage)
+	}
+	// The Anthropic adapter refuses image generation, so an image-capable row
+	// behind it must not advertise endpoints that can only fail.
+	anthropic := squareEndpoints(Model{
+		ProviderKind: adapter.KindAnthropic,
+		Capabilities: Capabilities{SupportsImageGen: true},
+	})
+	if !reflect.DeepEqual(anthropic, wantChat) {
+		t.Fatalf("anthropic image endpoints = %v, want only chat endpoints %v", anthropic, wantChat)
 	}
 }

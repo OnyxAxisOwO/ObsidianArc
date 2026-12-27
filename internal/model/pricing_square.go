@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/adapter"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/auth"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/group"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/httpx"
@@ -12,9 +13,12 @@ import (
 )
 
 // The model square is the public pricing catalogue. Its response is built from
-// a dedicated DTO rather than from Model: a provider id, base URL or upstream
-// model id that is not a field here cannot be leaked by a later edit that
-// forgets to strip it.
+// a dedicated DTO rather than from Model: provider id, provider name, base URL,
+// provider kind and credentials are not fields here, so no later edit can leak
+// them by forgetting to strip them. The model's public identity is APIRef:
+// api_name when the operator configured one, otherwise the upstream model id,
+// matching /api/models and /v1/models. An operator who wants the upstream id
+// private sets api_name (and display_name).
 type SquareResponse struct {
 	Models       []SquareModel `json:"models"`
 	Groups       []SquareGroup `json:"groups"`
@@ -30,8 +34,15 @@ type SquareGroup struct {
 	BillingMultiplier float64 `json:"billing_multiplier"`
 }
 
+// Publishing the square publishes the names and multipliers of the groups
+// listed here. The handler filters the list to groups that can reach at least
+// one visible model, so unrelated internal groups stay out of it.
+
 type SquareModel struct {
-	APIName     string `json:"api_name"`
+	// Copyable public id for usable rows (api_name when set, else the
+	// upstream model id). Empty on view-only rows so two rows never advertise
+	// the same copyable name and a card without use permission offers none.
+	APIName     string `json:"api_name,omitempty"`
 	DisplayName string `json:"display_name"`
 	Description string `json:"description"`
 	Avatar      string `json:"avatar"`
@@ -43,15 +54,34 @@ type SquareModel struct {
 }
 
 // PricingQuote carries rates effective at a group multiplier of 1: the model's
-// own multiplier and, where context tiers are configured, the first bracket
-// are already applied. A reader multiplies by the group's billing_multiplier
-// to see what billing charges that group.
+// own multiplier and any tier multiplier are already applied. A reader
+// multiplies by the group's billing_multiplier to see what billing charges
+// that group. When Tiers is present every bracket is listed with resolved
+// rates; the scalar PerMillion fields then hold the first bracket for older
+// readers and must not be presented as the whole price.
 type PricingQuote struct {
 	Mode       PricingMode             `json:"mode"`
 	PerMillion *PricingQuotePerMillion `json:"per_million,omitempty"`
 	Legacy     *PricingQuoteLegacy     `json:"legacy,omitempty"`
 	Tiered     bool                    `json:"tiered,omitempty"`
 	TierMode   TierMode                `json:"tier_mode,omitempty"`
+	Tiers      []PricingQuoteTier      `json:"tiers,omitempty"`
+}
+
+// PricingQuoteTier is one resolved context bracket, effective at a group
+// multiplier of 1. UpToTokens 0 marks the unbounded top bracket. Multiplier is
+// the combined model-and-tier multiplier already reflected in the rates; it is
+// informational and must not be applied a second time.
+type PricingQuoteTier struct {
+	UpToTokens            int     `json:"up_to_tokens"`
+	InputPricePerM        float64 `json:"input_price_per_m"`
+	OutputPricePerM       float64 `json:"output_price_per_m"`
+	ThinkingPricePerM     float64 `json:"thinking_price_per_m"`
+	CacheReadPricePerM    float64 `json:"cache_read_price_per_m"`
+	CacheWritePricePerM   float64 `json:"cache_write_per_m"`
+	CacheWrite1hPricePerM float64 `json:"cache_write_1h_per_m"`
+	RequestPrice          float64 `json:"request_price"`
+	Multiplier            float64 `json:"multiplier"`
 }
 
 type PricingQuotePerMillion struct {
@@ -138,8 +168,31 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 		models = append(models, toSquareModel(record, claims[PublicName(record.APIName, record.ModelID)]))
 	}
 
+	// Only groups that can reach at least one visible model are published:
+	// the square lists their names and multipliers for the price-preview
+	// switch, and an unrelated internal group is not part of that catalogue.
+	visibleModels := make(map[string]bool, len(records))
+	for _, record := range records {
+		visibleModels[record.ID] = true
+	}
 	squareGroups := make([]SquareGroup, 0, len(allGroups))
 	for _, record := range allGroups {
+		visible := record.AllowAllModels && len(visibleModels) > 0
+		if !visible {
+			grants, err := h.models.GroupModelGrants(ctx, record.ID)
+			if err != nil {
+				return httpx.Internal(err)
+			}
+			for _, grant := range grants {
+				if visibleModels[grant.ModelID] {
+					visible = true
+					break
+				}
+			}
+		}
+		if !visible {
+			continue
+		}
 		squareGroups = append(squareGroups, SquareGroup{
 			Name:              record.Name,
 			BillingMultiplier: effectiveGroupMultiplier(record.BillingMultiplier),
@@ -155,7 +208,6 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 
 func toSquareModel(record Model, claims int) SquareModel {
 	out := SquareModel{
-		APIName:      APIRef(record.ID, record.ModelID, record.APIName, claims),
 		DisplayName:  record.DisplayName,
 		Description:  record.Description,
 		Avatar:       record.Avatar,
@@ -163,6 +215,9 @@ func toSquareModel(record Model, claims int) SquareModel {
 		Capabilities: record.Capabilities,
 		Endpoints:    squareEndpoints(record),
 		Pricing:      quotePricing(record),
+	}
+	if record.Usable {
+		out.APIName = APIRef(record.ID, record.ModelID, record.APIName, claims)
 	}
 	for _, tier := range record.ReasoningTiers {
 		out.ReasoningTiers = append(out.ReasoningTiers, PublicTier{ID: tier.ID, Name: tier.Name})
@@ -172,11 +227,14 @@ func toSquareModel(record Model, claims int) SquareModel {
 
 // squareEndpoints lists the /v1 routes the compatibility layer serves for the
 // model. The layer translates between OpenAI Chat, Anthropic Messages and
-// OpenAI Responses for every provider, so a chat model answers on all three;
-// an image model also exposes the two image routes.
+// OpenAI Responses for every provider, so a chat model answers on all three.
+// Both image routes are served by the compatibility layer for the OpenAI
+// adapter, which handles generations and edits alike. The Anthropic adapter
+// refuses image generation, so an image-capable row behind it must not
+// advertise endpoints that can only fail.
 func squareEndpoints(m Model) []string {
 	out := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
-	if m.SupportsImageGen {
+	if m.SupportsImageGen && m.ProviderKind == adapter.KindOpenAI {
 		out = append(out, "/v1/images/generations", "/v1/images/edits")
 	}
 	return out
@@ -199,25 +257,48 @@ func quotePricing(m Model) PricingQuote {
 	rates := m.Pricing.baseRates()
 	tiers := sortPricingTiers(m.Pricing.PricingTiers)
 	quote := PricingQuote{Mode: PricingPerMillion}
-	tierMult := 1.0
 	if len(tiers) > 0 {
-		rates = rates.applyTier(tiers[0])
-		tierMult = rates.tierMult
 		quote.Tiered = true
 		quote.TierMode = m.PricingTierMode
 		if !quote.TierMode.Valid() {
 			quote.TierMode = TierModeFlat
 		}
+		for _, tier := range tiers {
+			resolved := rates.applyTier(tier)
+			bracketMult := modelMult * resolved.tierMult
+			quote.Tiers = append(quote.Tiers, PricingQuoteTier{
+				UpToTokens:            tier.UpToTokens,
+				InputPricePerM:        resolved.input * bracketMult,
+				OutputPricePerM:       resolved.output * bracketMult,
+				ThinkingPricePerM:     resolved.thinking * bracketMult,
+				CacheReadPricePerM:    resolved.cacheRead * bracketMult,
+				CacheWritePricePerM:   resolved.cacheWrite5m * bracketMult,
+				CacheWrite1hPricePerM: resolved.cacheWrite1h * bracketMult,
+				RequestPrice:          max(0.0, m.RequestPrice) * bracketMult,
+				Multiplier:            bracketMult,
+			})
+		}
+		// The scalar fields keep the first bracket for older readers.
+		first := quote.Tiers[0]
+		quote.PerMillion = &PricingQuotePerMillion{
+			InputPerM:        first.InputPricePerM,
+			OutputPerM:       first.OutputPricePerM,
+			ThinkingPerM:     first.ThinkingPricePerM,
+			CacheReadPerM:    first.CacheReadPricePerM,
+			CacheWritePerM:   first.CacheWritePricePerM,
+			CacheWrite1hPerM: first.CacheWrite1hPricePerM,
+			RequestPrice:     first.RequestPrice,
+		}
+		return quote
 	}
-	mult := modelMult * tierMult
 	quote.PerMillion = &PricingQuotePerMillion{
-		InputPerM:        rates.input * mult,
-		OutputPerM:       rates.output * mult,
-		ThinkingPerM:     rates.thinking * mult,
-		CacheReadPerM:    rates.cacheRead * mult,
-		CacheWritePerM:   rates.cacheWrite5m * mult,
-		CacheWrite1hPerM: rates.cacheWrite1h * mult,
-		RequestPrice:     max(0.0, m.RequestPrice) * mult,
+		InputPerM:        rates.input * modelMult,
+		OutputPerM:       rates.output * modelMult,
+		ThinkingPerM:     rates.thinking * modelMult,
+		CacheReadPerM:    rates.cacheRead * modelMult,
+		CacheWritePerM:   rates.cacheWrite5m * modelMult,
+		CacheWrite1hPerM: rates.cacheWrite1h * modelMult,
+		RequestPrice:     max(0.0, m.RequestPrice) * modelMult,
 	}
 	return quote
 }
