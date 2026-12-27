@@ -473,11 +473,11 @@ onBeforeUnmount(() => {
               >
             </div>
 
-            <div v-if="models.length" class="ai-pop-section">
+            <div v-if="chatModels.length" class="ai-pop-section">
               <span>{{ t('modelListLabel') }}</span>
               <span class="ai-pop-count">{{ String(filtered.length).padStart(2, '0') }}</span>
             </div>
-            <p v-if="!models.length" class="ai-pop-note">{{ t('modelsEmpty') }}</p>
+            <p v-if="!chatModels.length" class="ai-pop-note">{{ t('modelsEmpty') }}</p>
             <p v-else-if="!filtered.length" class="ai-pop-note">{{ t('modelSearchNone') }}</p>
             <!-- An overlay track rather than the system's scrollbar: where the
                  system draws one with a gutter, it took fifteen pixels off the

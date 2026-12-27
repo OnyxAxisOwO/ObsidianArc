@@ -205,3 +205,13 @@ it('keeps the list height through details and Back after the previous morph sett
   await nextTick();
   expect(body.style.height).toBe('220.25px');
 });
+
+it('says no models are available when only audio models exist', async () => {
+  models.value = [{ ...model('tts', 'Speaker'), supports_tts: true }];
+  selectedID.value = '';
+  await openList();
+  const note = host.querySelector('.ai-pop-note');
+  expect(note?.textContent).toContain(t('modelsEmpty'));
+  expect(note?.textContent).not.toContain(t('modelSearchNone'));
+  expect(host.querySelectorAll('.ai-pop-model-row').length).toBe(0);
+});

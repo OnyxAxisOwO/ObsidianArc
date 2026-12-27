@@ -58,7 +58,7 @@ function switchInput(host: HTMLElement, label: string): HTMLInputElement {
 }
 
 describe('audio switches in the model editor', () => {
-  it('seeds the per-request weight when an audio capability turns on', async () => {
+  it('seeds the per-request price on enable and restores it on disable', async () => {
     const host = document.createElement('div');
     document.body.append(host);
     const form = reactive(blankModelForm());
@@ -109,14 +109,37 @@ describe('audio switches in the model editor', () => {
       expect(form.tts).toBe(true);
       expect(form.requestWeight).toBe(1);
 
-      form.tts = false;
-      form.requestWeight = 0;
+      // Turning the switch off restores the free weight the form started with.
+      tts.click();
       await nextTick();
+      expect(form.tts).toBe(false);
+      expect(form.requestWeight).toBe(0);
+
       const asr = switchInput(host, 'Speech-to-text');
       asr.click();
       await nextTick();
       expect(form.asr).toBe(true);
       expect(form.requestWeight).toBe(1);
+      asr.click();
+      await nextTick();
+      expect(form.asr).toBe(false);
+      expect(form.requestWeight).toBe(0);
+
+      // In per-million mode the seed goes to request_price instead, and the
+      // legacy request_weight is left untouched.
+      form.pricingMode = 'per_million';
+      form.requestPrice = 0;
+      await nextTick();
+      const perMillionTTS = switchInput(host, 'Text-to-speech');
+      perMillionTTS.click();
+      await nextTick();
+      expect(form.tts).toBe(true);
+      expect(form.requestPrice).toBe(0.01);
+      expect(form.requestWeight).toBe(0);
+      perMillionTTS.click();
+      await nextTick();
+      expect(form.tts).toBe(false);
+      expect(form.requestPrice).toBe(0);
     } finally {
       app.unmount();
       host.remove();

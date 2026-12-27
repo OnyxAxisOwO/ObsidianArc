@@ -108,32 +108,83 @@ const routeChoices = computed(() => [
     .map((entry) => ({ value: entry.id, label: `${entry.display_name} — ${maskProvider(entry.provider_name)}` })),
 ]);
 
-// An image model's whole cost is its per-request weight: there are no tokens
-// to charge for, so the three token weights multiply out to nothing. That
-// weight starts at zero while the token weights start at one, so ticking this
-// box and saving used to produce a model that is free to use however often —
-// which is not what turning image generation on is meant to mean. Seeded
-// rather than enforced: an operator who wants it free can still set it back.
-// It runs from the switch, not a watch on the flag: a watch also fires when
-// open() loads a stored image model, and a free one saved at 0 came back as 1.
-function setImageGen(on: boolean): void {
-  form.value.imageGen = on;
-  if (on && !form.value.requestWeight) form.value.requestWeight = 1;
+// Image and audio models have no token charge to fall back on: their whole
+// price is per request (requestWeight in legacy mode, requestPrice in
+// per_million mode), which starts at zero. Turning one of those capabilities
+// on seeds a non-zero price so saving the model is not free by accident, and
+// remembers the prior value so turning the last such switch off restores it.
+// Editing a stored model never runs this: only the switch handlers call it.
+const PER_REQUEST_SEED = { legacy: 1, per_million: 0.01 } as const;
+
+interface PerRequestSeed {
+  mode: ModelForm['pricingMode'];
+  requestWeight: number;
+  requestPrice: number;
 }
 
-// Audio models have the same shape of cost as image models: there are no
-// tokens to charge for, so the per-request weight is the whole price. Seed it
-// when either audio switch turns on rather than saving a free model.
+let perRequestSeed: PerRequestSeed | null = null;
+
+function perRequestCapabilityOn(): boolean {
+  return form.value.imageGen || form.value.tts || form.value.asr;
+}
+
+function seedPerRequestPricing(): void {
+  const current = form.value;
+  if (perRequestSeed || !perRequestCapabilityOn()) return;
+  if (current.pricingMode === 'per_million') {
+    if (!current.requestPrice) {
+      perRequestSeed = {
+        mode: current.pricingMode,
+        requestWeight: current.requestWeight ?? 0,
+        requestPrice: current.requestPrice ?? 0,
+      };
+      current.requestPrice = PER_REQUEST_SEED.per_million;
+    }
+    return;
+  }
+  if (!current.requestWeight) {
+    perRequestSeed = {
+      mode: current.pricingMode,
+      requestWeight: current.requestWeight ?? 0,
+      requestPrice: current.requestPrice ?? 0,
+    };
+    current.requestWeight = PER_REQUEST_SEED.legacy;
+  }
+}
+
+function restorePerRequestPricing(): void {
+  const current = form.value;
+  if (!perRequestSeed || perRequestCapabilityOn()) return;
+  const seed = perRequestSeed;
+  perRequestSeed = null;
+  // A mode switch while the switch was on leaves the other mode's field alone.
+  if (current.pricingMode !== seed.mode) return;
+  if (seed.mode === 'per_million') {
+    if (current.requestPrice === PER_REQUEST_SEED.per_million) {
+      current.requestPrice = seed.requestPrice;
+    }
+  } else if (current.requestWeight === PER_REQUEST_SEED.legacy) {
+    current.requestWeight = seed.requestWeight;
+  }
+}
+
+function setImageGen(on: boolean): void {
+  form.value.imageGen = on;
+  if (on) seedPerRequestPricing();
+  else restorePerRequestPricing();
+}
+
 function setTTS(on: boolean): void {
   form.value.tts = on;
-  if (on && !form.value.requestWeight) form.value.requestWeight = 1;
+  if (on) seedPerRequestPricing();
+  else restorePerRequestPricing();
 }
 
 function setASR(on: boolean): void {
   form.value.asr = on;
-  if (on && !form.value.requestWeight) form.value.requestWeight = 1;
+  if (on) seedPerRequestPricing();
+  else restorePerRequestPricing();
 }
-
 
 // Computed so a render does not hand the select a new array, and so the
 // labels follow a change of language.
