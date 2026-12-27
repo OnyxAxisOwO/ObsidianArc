@@ -7,7 +7,7 @@
 // they were when this was part of the page: the object is the page's own
 // reactive form, so a field typed here is the field the page saves.
 
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import type { AdminModel, Group, Meta, ModelHealth, Provider, UsageBreakdown } from '@/admin/api';
 import OaBadge from '@/components/OaBadge.vue';
@@ -111,45 +111,53 @@ const routeChoices = computed(() => [
 // Image and audio models have no token charge to fall back on: their whole
 // price is per request (requestWeight in legacy mode, requestPrice in
 // per_million mode), which starts at zero. Turning one of those capabilities
-// on seeds a non-zero price so saving the model is not free by accident, and
-// remembers the prior value so turning the last such switch off restores it.
-// Editing a stored model never runs this: only the switch handlers call it.
+// on from none seeds a non-zero price so saving the model is not free by
+// accident, and remembers the prior value so turning the last such switch off
+// restores it. Switching pricing mode while one is on seeds the newly active
+// mode too. Editing a stored model never seeds: only an operator transition
+// does, and a replaced form (duplicate) starts a fresh session.
 const PER_REQUEST_SEED = { legacy: 1, per_million: 0.01 } as const;
 
+type PricingField = 'requestWeight' | 'requestPrice';
+
+interface FieldSeed {
+  seeded: boolean;
+  previous: number;
+}
+
 interface PerRequestSeed {
-  mode: ModelForm['pricingMode'];
-  requestWeight: number;
-  requestPrice: number;
+  requestWeight: FieldSeed;
+  requestPrice: FieldSeed;
 }
 
 let perRequestSeed: PerRequestSeed | null = null;
+let observedForm: ModelForm | null = null;
+let observedMode: ModelForm['pricingMode'] | null = null;
 
 function perRequestCapabilityOn(): boolean {
   return form.value.imageGen || form.value.tts || form.value.asr;
 }
 
-function seedPerRequestPricing(): void {
+function activePricingField(): PricingField {
+  return form.value.pricingMode === 'per_million' ? 'requestPrice' : 'requestWeight';
+}
+
+function seedActiveMode(): void {
   const current = form.value;
-  if (perRequestSeed || !perRequestCapabilityOn()) return;
-  if (current.pricingMode === 'per_million') {
-    if (!current.requestPrice) {
-      perRequestSeed = {
-        mode: current.pricingMode,
-        requestWeight: current.requestWeight ?? 0,
-        requestPrice: current.requestPrice ?? 0,
-      };
-      current.requestPrice = PER_REQUEST_SEED.per_million;
-    }
-    return;
-  }
-  if (!current.requestWeight) {
-    perRequestSeed = {
-      mode: current.pricingMode,
-      requestWeight: current.requestWeight ?? 0,
-      requestPrice: current.requestPrice ?? 0,
-    };
-    current.requestWeight = PER_REQUEST_SEED.legacy;
-  }
+  const field = activePricingField();
+  const value = current[field] ?? 0;
+  if (value !== 0) return;
+  perRequestSeed ??= {
+    requestWeight: { seeded: false, previous: 0 },
+    requestPrice: { seeded: false, previous: 0 },
+  };
+  const slot = perRequestSeed[field];
+  // Already seeded in this session and now zero means the operator cleared it;
+  // do not seed over that edit.
+  if (slot.seeded) return;
+  slot.seeded = true;
+  slot.previous = value;
+  current[field] = field === 'requestPrice' ? PER_REQUEST_SEED.per_million : PER_REQUEST_SEED.legacy;
 }
 
 function restorePerRequestPricing(): void {
@@ -157,33 +165,59 @@ function restorePerRequestPricing(): void {
   if (!perRequestSeed || perRequestCapabilityOn()) return;
   const seed = perRequestSeed;
   perRequestSeed = null;
-  // A mode switch while the switch was on leaves the other mode's field alone.
-  if (current.pricingMode !== seed.mode) return;
-  if (seed.mode === 'per_million') {
-    if (current.requestPrice === PER_REQUEST_SEED.per_million) {
-      current.requestPrice = seed.requestPrice;
-    }
-  } else if (current.requestWeight === PER_REQUEST_SEED.legacy) {
-    current.requestWeight = seed.requestWeight;
+  // Restore each field only while it still holds the value this session
+  // seeded, so an operator's own edit is never overwritten.
+  if (seed.requestWeight.seeded && current.requestWeight === PER_REQUEST_SEED.legacy) {
+    current.requestWeight = seed.requestWeight.previous;
+  }
+  if (seed.requestPrice.seeded && current.requestPrice === PER_REQUEST_SEED.per_million) {
+    current.requestPrice = seed.requestPrice.previous;
   }
 }
 
+// The parent replaces the form object when it opens another model or makes a
+// duplicate while this component stays mounted. A new form is a new edit
+// session; a pricing-mode change inside the same form seeds the new field.
+watch(
+  () => [form.value, form.value.pricingMode] as const,
+  ([current, mode]) => {
+    if (current !== observedForm) {
+      observedForm = current;
+      observedMode = mode;
+      perRequestSeed = null;
+      return;
+    }
+    if (mode !== observedMode) {
+      observedMode = mode;
+      if (perRequestCapabilityOn()) seedActiveMode();
+    }
+  },
+  { immediate: true },
+);
+
+function togglePerRequestCapability(set: (on: boolean) => void, on: boolean): void {
+  const wasOn = perRequestCapabilityOn();
+  set(on);
+  if (!on) {
+    restorePerRequestPricing();
+    return;
+  }
+  // Only the transition from no per-request capability to one seeds a price:
+  // enabling another while one is already on must not change an existing
+  // model's free price.
+  if (!wasOn) seedActiveMode();
+}
+
 function setImageGen(on: boolean): void {
-  form.value.imageGen = on;
-  if (on) seedPerRequestPricing();
-  else restorePerRequestPricing();
+  togglePerRequestCapability((value) => { form.value.imageGen = value; }, on);
 }
 
 function setTTS(on: boolean): void {
-  form.value.tts = on;
-  if (on) seedPerRequestPricing();
-  else restorePerRequestPricing();
+  togglePerRequestCapability((value) => { form.value.tts = value; }, on);
 }
 
 function setASR(on: boolean): void {
-  form.value.asr = on;
-  if (on) seedPerRequestPricing();
-  else restorePerRequestPricing();
+  togglePerRequestCapability((value) => { form.value.asr = value; }, on);
 }
 
 // Computed so a render does not hand the select a new array, and so the

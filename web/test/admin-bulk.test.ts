@@ -323,6 +323,31 @@ describe('AdminModels, several at once and in place', () => {
     expect(update).toHaveBeenCalledWith('img', expect.objectContaining({ request_weight: 0 }));
   });
 
+  it('resets per-request seeding when a model is duplicated in place', async () => {
+    const create = vi.spyOn(adminApi, 'createModel').mockResolvedValue({ model: model('copy') });
+    await mount([model('src')]);
+
+    host.querySelector<HTMLTableRowElement>('tbody tr')!.click();
+    await settle();
+    const audioSwitch = () => [...panels.querySelectorAll<HTMLElement>('.oa-switch-field')]
+      .find((entry) => entry.textContent?.includes(t('capTTS')))!
+      .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    audioSwitch().click();
+    await nextTick();
+    expect(audioSwitch().checked).toBe(true);
+
+    panels.querySelector<HTMLButtonElement>(`button[aria-label="${t('duplicate')}"]`)!.click();
+    await settle();
+    expect(audioSwitch().checked).toBe(false);
+    audioSwitch().click();
+    await nextTick();
+
+    panels.querySelector<HTMLButtonElement>('.oa-panel-foot .oa-btn.primary')!.click();
+    await settle();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0]![0]).toMatchObject({ supports_tts: true, request_weight: 1 });
+  });
+
   it('says why a refused move was refused, and still snaps back to the stored order', async () => {
     vi.spyOn(adminApi, 'reorderModels').mockRejectedValue(new ApiError(409, 'order_conflict', 'Another administrator moved this model first.'));
     await mount([model('a'), model('b')]);
