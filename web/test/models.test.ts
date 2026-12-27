@@ -42,6 +42,24 @@ const PAINTER = model('painter', { supports_image_gen: true });
 const TALKER = model('talker');
 const SPEAKER = model('speaker', { supports_tts: true });
 const LISTENER = model('listener', { supports_asr: true });
+// An older server predates the audio flags; a model payload without them is a
+// chat model, not an audio one.
+const LEGACY_API_MODEL: AvailableModel = {
+  id: 'legacy',
+  display_name: 'Legacy',
+  description: '',
+  avatar: '',
+  supports_reasoning: false,
+  supports_images: false,
+  supports_vision: false,
+  supports_streaming: true,
+  supports_system_prompt: true,
+  supports_tools: false,
+  supports_image_gen: false,
+  supports_chat_image_gen: false,
+  context_window: 0,
+  max_output_tokens: 0,
+};
 
 function answerWith(list: AvailableModel[]): void {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ models: list }), {
@@ -88,6 +106,15 @@ describe('which models a conversation may use', () => {
     expect(selectedID.value).toBe('');
     // What the composer reads to decide whether it can send at all.
     expect(currentModel.value).toBeNull();
+  });
+
+  it('treats a model missing the optional audio capability fields as a chat model', async () => {
+    answerWith([LEGACY_API_MODEL, SPEAKER]);
+    await loadModels();
+
+    expect(chatModels.value.map((entry) => entry.id)).toEqual(['legacy']);
+    expect(selectedID.value).toBe('legacy');
+    expect(currentModel.value?.id).toBe('legacy');
   });
 
   it('keeps audio models in the catalogue but out of the chat picker', async () => {

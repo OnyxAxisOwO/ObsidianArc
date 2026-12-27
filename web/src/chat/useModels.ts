@@ -22,10 +22,16 @@ interface ModelCapabilities {
   supports_image_gen: boolean;
   /** It draws inside a conversation, which is what the transcript marks. */
   supports_chat_image_gen: boolean;
-  /** Serves /v1/audio/speech. Audio models are not offered in the chat picker. */
-  supports_tts: boolean;
-  /** Serves /v1/audio/transcriptions. Audio models are not offered in the chat picker. */
-  supports_asr: boolean;
+  /**
+   * Serves /v1/audio/speech. Audio models are not offered in the chat picker.
+   * Optional so an older API response without the audio flags still parses.
+   */
+  supports_tts?: boolean;
+  /**
+   * Serves /v1/audio/transcriptions. Audio models are not offered in the chat
+   * picker. Optional for the same reason as supports_tts.
+   */
+  supports_asr?: boolean;
   context_window: number;
   max_output_tokens: number;
 }
@@ -150,7 +156,7 @@ export const reasoning = ref<ReasoningState>({ enabled: false, effort: 'medium' 
 // the backoffice can still see them, while the chat picker and default-model
 // fallback only ever consider the models a conversation can actually call.
 export function isAudioModel(model: Pick<ModelCapabilities, 'supports_tts' | 'supports_asr'> | null | undefined): boolean {
-  return !!model && (model.supports_tts || model.supports_asr);
+  return !!model && (model.supports_tts === true || model.supports_asr === true);
 }
 
 export const chatModels = computed<AvailableModel[]>(() =>

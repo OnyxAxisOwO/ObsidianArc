@@ -227,12 +227,12 @@ a handful of `ref`s in `stores/session.ts` and `chat/useChat.ts`.
 | --- | --- | --- |
 | Idle resident memory (SQLite, no traffic) | < 30 MB | ~16 MB |
 | Cold start to serving | < 100 ms | 28 ms |
-| Binary (SQLite + embedded SPA) | < 30 MB | 29.34 MB (25.63 MB using `-tags nosqlite`, Linux amd64, Go 1.27.5), including 0.44 MB of precompressed frontend assets and 0.41 MB of embedded zone data. |
-| Frontend, on the wire | < 135 kB | 174.77 kB with brotli (154.16 JS + 20.61 CSS), 207.28 kB with gzip. The enforced gzip budget is 210 kB. |
+| Binary (SQLite + embedded SPA) | < 30 MB | 29.34 MB (25.64 MB using `-tags nosqlite`, Linux amd64, Go 1.27.5), including 0.44 MB of precompressed frontend assets and 0.41 MB of embedded zone data. |
+| Frontend, on the wire | < 135 kB | 174.78 kB with brotli (154.17 JS + 20.61 CSS), 207.28 kB with gzip. The enforced gzip budget is 210 kB. |
 | Background goroutines at idle | 3 | 3 (request log, janitor, backup scheduler) |
 | Under load, 200 streamed turns at 20 concurrent | — | ~54 MB peak, 11 OS threads |
 
-Measured on 2026-12-26 with the audio capability work. The image lab loads 5.87 kB of gzip JavaScript when opened from chat or the backoffice. The build has 22 core assets. The Chinese dictionary is 21.47 kB gzip and 17.85 kB brotli. Backoffice Chinese adds 40.37 kB gzip. The backoffice itself adds 185.72 kB JS and 15.89 kB CSS gzip. All precompressed brotli copies total 440,030 bytes. Go 1.27.5 with `-trimpath -ldflags="-s -w"` produced 29,335,815 bytes for Linux amd64 and 25,633,031 bytes with `-tags nosqlite`.
+Measured on 2026-12-26 with the audio capability work. The image lab loads 5.87 kB of gzip JavaScript when opened from chat or the backoffice. The build has 22 core assets. The Chinese dictionary is 21.47 kB gzip and 17.85 kB brotli. Backoffice Chinese adds 40.37 kB gzip. The backoffice itself adds 185.72 kB JS and 15.89 kB CSS gzip. All precompressed brotli copies total 440,041 bytes. Go 1.27.5 with `-trimpath -ldflags="-s -w"` produced 29,335,815 bytes for Linux amd64 and 25,637,127 bytes with `-tags nosqlite`.
 
 Remeasured on 2026-11-14 after per-message web search joined the composer
 and, from main, the image lab appends the picked aspect ratio, a generation
