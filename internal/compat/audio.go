@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
@@ -22,6 +23,12 @@ import (
 // while keeping the parsed file and the rebuilt multipart form bounded in
 // memory. A whole instance setting would be more knobs than the endpoint needs.
 const maxAudioUploadBytes = 25 << 20
+
+// Files larger than this go to temporary files instead of staying whole in
+// memory inside the parsed form. The handler still reads the one file into
+// memory to rebuild the outbound form, so holding every upload twice is
+// avoidable weight; RemoveAll below deletes any spilled files.
+const audioFormMemoryBytes = 1 << 20
 
 func (h *Handlers) speech(w http.ResponseWriter, r *http.Request, who caller) error {
 	releasePlace, err := h.claimBody(w, r, who)
@@ -106,7 +113,7 @@ func (h *Handlers) transcriptions(w http.ResponseWriter, r *http.Request, who ca
 	// argument is only where it stops holding parts in memory; without this
 	// ceiling a sender could make it write unbounded temp files.
 	r.Body = http.MaxBytesReader(w, r.Body, maxAudioUploadBytes)
-	if err := r.ParseMultipartForm(maxAudioUploadBytes); err != nil {
+	if err := r.ParseMultipartForm(audioFormMemoryBytes); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			return apiError{
@@ -216,12 +223,24 @@ func (h *Handlers) streamAudio(
 		w.Header().Set("Content-Type", result.ContentType)
 	}
 	w.WriteHeader(http.StatusOK)
-	if _, err := io.Copy(w, result.Body); err != nil {
-		failure := err
-		if r.Context().Err() != nil {
-			failure = context.Canceled
+	failure, clientGone := copyAudioStream(w, result.Body)
+	if failure != nil {
+		// A write failure is the caller hanging up. A provider read failure is
+		// still the provider's failure even if the caller also cancelled, so it
+		// must not be rewritten into an abort. Transport read errors arrive
+		// unwrapped, so classify them as upstream faults for the ledger.
+		gone := abandoned(clientGone, r, failure)
+		final := abortedWhenGone(failure, gone)
+		if !gone {
+			var upstream *adapter.Error
+			if !errors.As(final, &upstream) {
+				final = &adapter.Error{Kind: adapter.ErrorUpstream, Message: "The provider's audio stream failed: " + final.Error()}
+			}
 		}
-		h.recordAudio(r.Context(), who, resolved, requestID, startedAt, failure)
+		status, code := turnOutcome(final)
+		slog.ErrorContext(r.Context(), "audio stream failed",
+			"code", code, "status", string(status), "error", final)
+		h.recordAudio(r.Context(), who, resolved, requestID, startedAt, final)
 		// The status line and audio bytes are already on the wire; returning an
 		// error here would append a JSON envelope to the audio the caller is
 		// reading. The failure is recorded so it is still billed as a failure.
@@ -229,6 +248,27 @@ func (h *Handlers) streamAudio(
 	}
 	h.recordAudio(r.Context(), who, resolved, requestID, startedAt, nil)
 	return nil
+}
+
+// copyAudioStream copies one upstream audio answer to the caller and reports
+// which side failed: a write error means the caller is gone; a read error is
+// the provider's and stays an error even if the caller also hangs up.
+func copyAudioStream(w http.ResponseWriter, body io.Reader) (failure error, clientGone bool) {
+	buffer := make([]byte, 32*1024)
+	for {
+		n, readErr := body.Read(buffer)
+		if n > 0 {
+			if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
+				return writeErr, true
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return nil, false
+			}
+			return readErr, false
+		}
+	}
 }
 
 // recordAudio settles an audio call the way record settles a completion, with

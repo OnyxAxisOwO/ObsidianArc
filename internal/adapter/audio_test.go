@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAudioEndpointResolution(t *testing.T) {
@@ -59,6 +60,36 @@ func TestAudioEndpointResolution(t *testing.T) {
 			"https://gateway.example.com/openai",
 			"https://gateway.example.com/openai/v1/audio/speech",
 			"https://gateway.example.com/openai/v1/audio/transcriptions",
+		},
+		{
+			"https://api.openai.com/v1/chat/completions/",
+			"https://api.openai.com/v1/audio/speech",
+			"https://api.openai.com/v1/audio/transcriptions",
+		},
+		{
+			"https://api.openai.com/v1/audio/speech/",
+			"https://api.openai.com/v1/audio/speech",
+			"https://api.openai.com/v1/audio/transcriptions",
+		},
+		{
+			"https://api.openai.com/v1/images/generations",
+			"https://api.openai.com/v1/audio/speech",
+			"https://api.openai.com/v1/audio/transcriptions",
+		},
+		{
+			"https://api.openai.com/v1/images/edits",
+			"https://api.openai.com/v1/audio/speech",
+			"https://api.openai.com/v1/audio/transcriptions",
+		},
+		{
+			"https://api.openai.com/v1/audio",
+			"https://api.openai.com/v1/audio/speech",
+			"https://api.openai.com/v1/audio/transcriptions",
+		},
+		{
+			"https://api.openai.com/v1/audio/",
+			"https://api.openai.com/v1/audio/speech",
+			"https://api.openai.com/v1/audio/transcriptions",
 		},
 	}
 	for _, tc := range cases {
@@ -301,5 +332,228 @@ func TestAudioNon2xxIncludingRedirectIsRefused(t *testing.T) {
 	var upstream *Error
 	if !errors.As(err, &upstream) {
 		t.Fatalf("302 err = %v, want a classified refusal rather than an audio response", err)
+	}
+}
+
+func TestSpeechPreservesLargeIntegerParameters(t *testing.T) {
+	var raw []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write([]byte("audio"))
+	}))
+	defer server.Close()
+
+	reg := testRegistry()
+	res, err := reg.Speech(context.Background(), Provider{
+		Kind: KindOpenAI, BaseURL: server.URL, APIKey: "sk-provider",
+	}, SpeechRequest{
+		Model: "tts",
+		Fields: map[string]json.RawMessage{
+			"input": json.RawMessage(`"hi"`),
+			"seed":  json.RawMessage(`9007199254740993`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Speech: %v", err)
+	}
+	_ = res.Body.Close()
+	if !strings.Contains(string(raw), `"seed":9007199254740993`) {
+		t.Errorf("large integer parameter was altered: %s", raw)
+	}
+}
+
+func TestTranscribeNonASCIIFilenameStaysInPlainFilenameParameter(t *testing.T) {
+	var raw []byte
+	var contentType string
+	var parsedName string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ = io.ReadAll(r.Body)
+		contentType = r.Header.Get("Content-Type")
+		_, params, err := mime.ParseMediaType(contentType)
+		if err != nil {
+			http.Error(w, "bad content type", http.StatusBadRequest)
+			return
+		}
+		form, err := multipart.NewReader(bytes.NewReader(raw), params["boundary"]).ReadForm(1 << 20)
+		if err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		defer form.RemoveAll()
+		if files := form.File["file"]; len(files) == 1 {
+			parsedName = files[0].Filename
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"text":"ok"}`)
+	}))
+	defer server.Close()
+
+	reg := testRegistry()
+	res, err := reg.Transcribe(context.Background(), Provider{
+		Kind: KindOpenAI, BaseURL: server.URL, APIKey: "sk-provider",
+	}, TranscriptionRequest{
+		Model: "whisper",
+		File:  TranscriptionFile{FieldName: "file", Filename: "会议.wav", ContentType: "audio/wav", Data: []byte("x")},
+	})
+	if err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+	_ = res.Body.Close()
+	header := string(raw)
+	if strings.Contains(header, "filename*=") {
+		t.Errorf("disposition used filename*= instead of filename=: %s", header)
+	}
+	if !strings.Contains(header, `filename="会议.wav"`) {
+		t.Errorf("raw multipart has no quoted UTF-8 filename: %s", header)
+	}
+	if parsedName != "会议.wav" {
+		t.Errorf("upstream parsed filename %q, want 会议.wav (content-type %q)", parsedName, contentType)
+	}
+}
+
+func TestAudioRejectsUnexpectedSuccessfulResponses(t *testing.T) {
+	cases := []struct {
+		name        string
+		transcribe  bool
+		status      int
+		contentType string
+		body        string
+	}{
+		{"speech html", false, http.StatusOK, "text/html", "<html>login</html>"},
+		{"speech json error", false, http.StatusOK, "application/json", `{"error":"provider url"}`},
+		{"speech text", false, http.StatusOK, "text/plain", "oops"},
+		{"speech 204", false, http.StatusNoContent, "audio/mpeg", ""},
+		{"speech 206", false, http.StatusPartialContent, "audio/mpeg", "part"},
+		{"transcription html", true, http.StatusOK, "text/html", "<html>login</html>"},
+		{"transcription audio", true, http.StatusOK, "audio/mpeg", "bytes"},
+		{"transcription 204", true, http.StatusNoContent, "application/json", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.contentType != "" {
+					w.Header().Set("Content-Type", tc.contentType)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+
+			reg := testRegistry()
+			p := Provider{Kind: KindOpenAI, BaseURL: server.URL, APIKey: "sk-provider"}
+			var err error
+			if tc.transcribe {
+				_, err = reg.Transcribe(context.Background(), p, TranscriptionRequest{
+					Model: "whisper",
+					File:  TranscriptionFile{FieldName: "file", Filename: "a.wav", ContentType: "audio/wav", Data: []byte("x")},
+				})
+			} else {
+				_, err = reg.Speech(context.Background(), p, SpeechRequest{
+					Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)},
+				})
+			}
+			var upstream *Error
+			if !errors.As(err, &upstream) || upstream.Kind != ErrorUpstream {
+				t.Fatalf("err = %v, want an ErrorUpstream refusal", err)
+			}
+			if upstream.Status != tc.status {
+				t.Errorf("Status = %d, want %d", upstream.Status, tc.status)
+			}
+			if strings.Contains(upstream.PublicMessage(), "login") || strings.Contains(upstream.PublicMessage(), "provider url") {
+				t.Errorf("PublicMessage leaked upstream content: %s", upstream.PublicMessage())
+			}
+		})
+	}
+}
+
+func TestAudioRejectsMissingContentType(t *testing.T) {
+	for name, accept := range map[string]func(string) bool{
+		"speech":        isSpeechResponseType,
+		"transcription": isTranscriptionResponseType,
+	} {
+		response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("bytes"))}
+		_, err := audioResponse(Provider{Kind: KindOpenAI}, "https://provider.example/v1/audio", response, accept)
+		var upstream *Error
+		if !errors.As(err, &upstream) || upstream.Kind != ErrorUpstream {
+			t.Errorf("%s: err = %v, want an upstream refusal for a missing content type", name, err)
+		}
+	}
+}
+
+func TestSpeechAcceptsOctetStream(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = io.WriteString(w, "bytes")
+	}))
+	defer server.Close()
+	reg := testRegistry()
+	res, err := reg.Speech(context.Background(), Provider{Kind: KindOpenAI, BaseURL: server.URL},
+		SpeechRequest{Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)}})
+	if err != nil {
+		t.Fatalf("Speech: %v", err)
+	}
+	_ = res.Body.Close()
+	if res.ContentType != "application/octet-stream" {
+		t.Errorf("Content-Type = %q", res.ContentType)
+	}
+}
+
+func TestAudioHTTPStatusClassifications(t *testing.T) {
+	cases := []struct {
+		status int
+		kind   ErrorKind
+	}{
+		{http.StatusUnauthorized, ErrorAuth},
+		{http.StatusForbidden, ErrorAuth},
+		{http.StatusTooManyRequests, ErrorRateLimit},
+		{http.StatusInternalServerError, ErrorUpstream},
+		{http.StatusBadRequest, ErrorInvalidRequest},
+		{http.StatusFound, ErrorInvalidRequest},
+	}
+	for _, tc := range cases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if tc.status >= 300 && tc.status < 400 {
+				http.Redirect(w, r, "https://elsewhere.example", tc.status)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(tc.status)
+			_, _ = io.WriteString(w, `{"error":{"message":"detail"}}`)
+		}))
+		reg := testRegistry()
+		_, err := reg.Speech(context.Background(), Provider{Kind: KindOpenAI, BaseURL: server.URL},
+			SpeechRequest{Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)}})
+		server.Close()
+		var upstream *Error
+		if !errors.As(err, &upstream) || upstream.Kind != tc.kind || upstream.Status != tc.status {
+			t.Errorf("HTTP %d: err = %v, want kind %s status %d", tc.status, err, tc.kind, tc.status)
+		}
+	}
+}
+
+func TestAudioTimeoutAndCancellationAreClassified(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = io.WriteString(w, "late")
+	}))
+	defer slow.Close()
+
+	reg := testRegistry()
+	_, err := reg.Speech(context.Background(), Provider{
+		Kind: KindOpenAI, BaseURL: slow.URL, Timeout: 20 * time.Millisecond,
+	}, SpeechRequest{Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)}})
+	var upstream *Error
+	if !errors.As(err, &upstream) || upstream.Kind != ErrorNetwork {
+		t.Errorf("timeout err = %v, want network classification", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = reg.Speech(ctx, Provider{Kind: KindOpenAI, BaseURL: slow.URL},
+		SpeechRequest{Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)}})
+	if !errors.As(err, &upstream) || upstream.Kind != ErrorCancelled {
+		t.Errorf("cancelled err = %v, want cancelled classification", err)
 	}
 }

@@ -234,14 +234,20 @@ func transcriptionsEndpoint(base string) string { return audioAction(base, "tran
 // for images.
 func audioAction(base, action string) string {
 	trimmed := strings.TrimRight(base, "/")
-	if strings.HasSuffix(trimmed, "/chat/completions") {
-		trimmed = strings.TrimSuffix(trimmed, "/chat/completions")
+	for _, suffix := range []string{"/chat/completions", "/images/generations", "/images/edits"} {
+		if strings.HasSuffix(trimmed, suffix) {
+			trimmed = strings.TrimSuffix(trimmed, suffix)
+			break
+		}
 	}
 	if strings.HasSuffix(trimmed, "/audio/speech") {
 		return strings.TrimSuffix(trimmed, "speech") + action
 	}
 	if strings.HasSuffix(trimmed, "/audio/transcriptions") {
 		return strings.TrimSuffix(trimmed, "transcriptions") + action
+	}
+	if strings.HasSuffix(trimmed, "/audio") {
+		return trimmed + "/" + action
 	}
 	if strings.HasSuffix(trimmed, "/v1") {
 		return trimmed + "/audio/" + action

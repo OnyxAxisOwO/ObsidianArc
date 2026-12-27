@@ -22,7 +22,7 @@ curl https://ai.example.com/v1/audio/speech \
 
 除 `model` 外，请求中的字段原样转发给上游；`model` 始终替换为该模型的上游模型 ID。模型配置里的 `request_override` 会覆盖同名请求字段（设为 `null` 可删除字段），但不能覆盖 `model`。
 
-响应的 `Content-Type` 与上游一致（如 `audio/mpeg`、`audio/wav`）。
+上游必须以 HTTP 200 且 `Content-Type` 为 `audio/*`（或 `application/octet-stream`）作答；符合时响应的 `Content-Type` 与上游一致（如 `audio/mpeg`、`audio/wav`）。其他 2xx 状态（如 204/206）或文本、HTML、JSON 等非音频内容会被视为上游错误并返回 502，不转发给调用方也不计费。
 
 ## 语音转文字
 
@@ -37,10 +37,12 @@ curl https://ai.example.com/v1/audio/transcriptions \
   -F file=@meeting.wav
 ```
 
-请求体上限为 25 MiB，超出返回 413。响应体与 `Content-Type` 原样透传（通常是 `application/json` 或 `text/plain`）。
+请求体上限为 25 MiB，超出返回 413。只转发第一个 `file` 文件部分，多余的文件部分会被丢弃。上游必须以 HTTP 200 且 `Content-Type` 为 `application/json` 或 `text/plain`（可带 `charset` 等参数）作答，响应体与 `Content-Type` 原样透传；其他 2xx 状态或 `text/html` 等内容返回 502。
 
 ## 用量与限制
 
-两个端点按**每次请求**计费：使用模型配置的每次请求价格（传统模式为 `request_weight`，按百万 Token 模式为 `request_price`），再乘以模型倍率与用户组倍率。上游失败或请求被取消时不扣费，预占额度会释放。上游非 2xx 响应会按统一的 OpenAI 错误格式返回，不包含上游地址或错误原文。
+两个端点按**每次请求**计费：使用模型配置的每次请求价格（兼容权重模式为 `request_weight`，按百万 Token 模式为 `request_price`），再乘以模型倍率与用户组倍率。当前版本仅支持按次计费，按字符数或音频时长计费尚未实现。
 
-注意：`request_weight` 默认是 0，管理员需要为音频模型设置价格，否则调用免费。
+注意：按次价格默认是 0，管理员需要为音频模型设置价格，否则调用免费。在按百万 Token 模式下，`price_multiplier` 为 0 会让请求费用同为 0（全局既有语义，管理后台切换音频能力时会为缺省价格填入非零种子值，但不会强制）。
+
+上游非 2xx 响应以及不符合预期类型的 2xx 响应会返回统一的 OpenAI 错误格式（502 等，不包含上游地址或错误原文），不扣费且释放预占额度。上游已经返回 200 后，如果客户端中途断开或上游音频流读取失败，也不会扣费并释放预占额度（流复制失败会记录服务端错误日志）。响应体上限沿用适配器的 64 MiB `responseLimit`；上游返回响应头后不再有单独的流空闲超时，连接由客户端断开或全局上游超时约束。

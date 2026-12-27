@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ type audioStub struct {
 	status      int
 	contentType string
 	body        string
+	truncate    bool
 	paths       []string
 }
 
@@ -33,10 +35,13 @@ func newAudioStub(t *testing.T) *audioStub {
 		raw, _ := io.ReadAll(r.Body)
 		_ = raw
 		stub.mu.Lock()
-		status, contentType, body := stub.status, stub.contentType, stub.body
+		status, contentType, body, truncate := stub.status, stub.contentType, stub.body, stub.truncate
 		stub.paths = append(stub.paths, r.URL.Path)
 		stub.mu.Unlock()
 		w.Header().Set("Content-Type", contentType)
+		if truncate {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)+64))
+		}
 		w.WriteHeader(status)
 		_, _ = io.WriteString(w, body)
 	}))
@@ -47,7 +52,13 @@ func newAudioStub(t *testing.T) *audioStub {
 func (s *audioStub) reply(status int, contentType, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.status, s.contentType, s.body = status, contentType, body
+	s.status, s.contentType, s.body, s.truncate = status, contentType, body, false
+}
+
+func (s *audioStub) truncateReply(status int, contentType, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status, s.contentType, s.body, s.truncate = status, contentType, body, true
 }
 
 func (s *audioStub) calls() int {
@@ -90,15 +101,19 @@ func createAudioModel(t *testing.T, in *instance, admin *session, providerID str
 	return decode[map[string]any](t, created)["model"].(map[string]any)["id"].(string)
 }
 
-func grantDefaultGroupWallet(t *testing.T, in *instance, multiplier float64) {
+func grantDefaultGroupBilling(t *testing.T, in *instance, mode group.BillingMode, multiplier float64) {
 	t.Helper()
 	allowAll := true
-	walletOnly := group.BillingWalletOnly
 	if _, err := group.NewStore(in.db).Update(t.Context(), nil, storedDefaultGroupID(t, in), group.Update{
-		AllowAllModels: &allowAll, BillingMode: &walletOnly, BillingMultiplier: &multiplier,
+		AllowAllModels: &allowAll, BillingMode: &mode, BillingMultiplier: &multiplier,
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func grantDefaultGroupWallet(t *testing.T, in *instance, multiplier float64) {
+	t.Helper()
+	grantDefaultGroupBilling(t, in, group.BillingWalletOnly, multiplier)
 }
 
 func fundWallet(t *testing.T, in *instance, userID string, micros int64) {
@@ -471,4 +486,280 @@ func errorCodeFromBody(t *testing.T, body []byte) string {
 		t.Fatalf("decode error body %q: %v", body, err)
 	}
 	return payload.Error.Code
+}
+
+// One hold and one settlement must agree to the micro even when the per-request
+// fee, model multiplier and group multiplier all have fractional digits.
+func TestAudioFractionalPricingReserveMatchesSettlement(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	member := in.register("member", "a-good-password")
+	upstream := newAudioStub(t)
+	provider := createAudioProvider(t, in, admin, upstream)
+	createAudioModel(t, in, admin, provider, map[string]any{
+		"supports_tts": true, "request_price": 0.005, "price_multiplier": 0.3335,
+	})
+	grantDefaultGroupWallet(t, in, 0.7)
+	in.enableAPI(admin)
+	token := in.mintKey(member)
+	fundWallet(t, in, member.userID, 1_000_000)
+
+	res := in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token, `{"model":"Voice Model","input":"hello"}`)
+	if res.Code != http.StatusOK {
+		t.Fatalf("speech: %d %s", res.Code, res.Body.String())
+	}
+	// CalculateCost(Usage{}, 1) rounds 0.005 * 0.3335 = 0.0016675 to 1668 micros
+	// (0.001668 credits); * 0.7 = 0.0011676 -> 1168 micros, the same single
+	// rounding the settlement applies.
+	const wantMicros = int64(1168)
+	bal, err := in.server.wallet.Balance(t.Context(), nil, member.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.BalanceMicros != 1_000_000-wantMicros || bal.ReservedMicros != 0 {
+		t.Errorf("wallet = balance %d reserved %d, want %d/0", bal.BalanceMicros, bal.ReservedMicros, 1_000_000-wantMicros)
+	}
+	var holds int
+	if err := in.db.QueryRow(t.Context(), `SELECT COUNT(*) FROM wallet_holds WHERE user_id = ?`, member.userID).Scan(&holds); err != nil {
+		t.Fatal(err)
+	}
+	if holds != 0 {
+		t.Errorf("wallet_holds = %d, want 0", holds)
+	}
+	var (
+		credits    float64
+		costMicros int64
+	)
+	if err := in.db.QueryRow(t.Context(),
+		`SELECT credits, cost_micros FROM usage_records WHERE user_id = ?`, member.userID).
+		Scan(&credits, &costMicros); err != nil {
+		t.Fatal(err)
+	}
+	if costMicros != wantMicros {
+		t.Errorf("usage cost_micros = %d, want %d", costMicros, wantMicros)
+	}
+	if math.Abs(credits-0.0011676) > 1e-9 {
+		t.Errorf("usage credits = %v, want 0.0011676", credits)
+	}
+}
+
+// Quota-backed modes reserve and settle the per-request charge in the allowance
+// window, and an upstream failure restores the reservation completely.
+func TestAudioQuotaBillingAndFailureRefund(t *testing.T) {
+	for _, mode := range []group.BillingMode{group.BillingQuotaOnly, group.BillingQuotaThenWallet} {
+		t.Run(string(mode), func(t *testing.T) {
+			in := newInstance(t)
+			admin := in.register("founder", "a-good-password")
+			member := in.register("member", "a-good-password")
+			upstream := newAudioStub(t)
+			provider := createAudioProvider(t, in, admin, upstream)
+			createAudioModel(t, in, admin, provider, map[string]any{
+				"supports_tts": true, "request_price": 0.1, "price_multiplier": 1.0,
+			})
+			grantDefaultGroupBilling(t, in, mode, 1)
+			in.enableAPI(admin)
+			token := in.mintKey(member)
+			if res := in.do(http.MethodPut, "/api/admin/quota/policies", map[string]any{
+				"scope": "global", "windows": map[string]any{"5h": map[string]any{"enabled": true, "credits": 1.0}},
+			}, admin); res.Code != http.StatusOK {
+				t.Fatalf("save policy: %d %s", res.Code, res.Body.String())
+			}
+
+			windowCredits := func() float64 {
+				var credits float64
+				if err := in.db.QueryRow(t.Context(),
+					`SELECT COALESCE(SUM(credits), 0) FROM usage_counters WHERE scope_key = ? AND window_kind = '5h'`,
+					"u:"+member.userID).Scan(&credits); err != nil {
+					t.Fatal(err)
+				}
+				return credits
+			}
+
+			ok := in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token, `{"model":"Voice Model","input":"hello"}`)
+			if ok.Code != http.StatusOK {
+				t.Fatalf("speech: %d %s", ok.Code, ok.Body.String())
+			}
+			if got := windowCredits(); math.Abs(got-0.1) > 1e-9 {
+				t.Errorf("5h window credits after success = %v, want 0.1", got)
+			}
+
+			upstream.reply(http.StatusInternalServerError, "application/json", `{"error":{"message":"down"}}`)
+			failed := in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token, `{"model":"Voice Model","input":"hello"}`)
+			if failed.Code != http.StatusBadGateway {
+				t.Fatalf("failed speech: %d %s", failed.Code, failed.Body.String())
+			}
+			if got := windowCredits(); math.Abs(got-0.1) > 1e-9 {
+				t.Errorf("5h window credits after failure = %v, want 0.1 (reservation restored)", got)
+			}
+		})
+	}
+}
+
+// Legacy pricing mode bills the per-request weight the same way per_million mode
+// bills request_price.
+func TestAudioLegacyRequestWeightBilling(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	member := in.register("member", "a-good-password")
+	upstream := newAudioStub(t)
+	provider := createAudioProvider(t, in, admin, upstream)
+	createAudioModel(t, in, admin, provider, map[string]any{
+		"supports_tts": true, "pricing_mode": "legacy", "request_weight": 2.0, "price_multiplier": 1.0,
+	})
+	grantDefaultGroupWallet(t, in, 1)
+	in.enableAPI(admin)
+	token := in.mintKey(member)
+	fundWallet(t, in, member.userID, 10_000_000)
+
+	res := in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token, `{"model":"Voice Model","input":"hello"}`)
+	if res.Code != http.StatusOK {
+		t.Fatalf("speech: %d %s", res.Code, res.Body.String())
+	}
+	bal, err := in.server.wallet.Balance(t.Context(), nil, member.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.BalanceMicros != 8_000_000 || bal.ReservedMicros != 0 {
+		t.Errorf("wallet = balance %d reserved %d, want 8000000/0", bal.BalanceMicros, bal.ReservedMicros)
+	}
+	var (
+		credits    float64
+		costMicros int64
+	)
+	if err := in.db.QueryRow(t.Context(),
+		`SELECT credits, cost_micros FROM usage_records WHERE user_id = ?`, member.userID).
+		Scan(&credits, &costMicros); err != nil {
+		t.Fatal(err)
+	}
+	if credits != 2 || costMicros != 2_000_000 {
+		t.Errorf("usage = credits %v cost %d, want 2 / 2000000", credits, costMicros)
+	}
+}
+
+// A provider that answers 200 with HTML or a JSON error envelope is refused
+// before the client sees it and without charging the account.
+func TestAudioNonAudioSuccessIsRejectedWithoutCharge(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	member := in.register("member", "a-good-password")
+	upstream := newAudioStub(t)
+	provider := createAudioProvider(t, in, admin, upstream)
+	createAudioModel(t, in, admin, provider, map[string]any{"supports_tts": true, "supports_asr": true})
+	grantDefaultGroupWallet(t, in, 1)
+	in.enableAPI(admin)
+	token := in.mintKey(member)
+	fundWallet(t, in, member.userID, 1_000_000)
+
+	responses := []struct {
+		contentType string
+		body        string
+		transcribe  bool
+	}{
+		{"text/html", "<html>login https://internal.example</html>", false},
+		{"application/json", `{"error":{"message":"secret https://internal.example"}}`, false},
+		{"text/html", "<html>login https://internal.example</html>", true},
+	}
+	for i, tc := range responses {
+		upstream.reply(http.StatusOK, tc.contentType, tc.body)
+		var res *httptest.ResponseRecorder
+		if tc.transcribe {
+			res = postAudioMultipart(t, in, "/v1/audio/transcriptions", token, "Voice Model", []byte("audio"))
+		} else {
+			res = in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token, `{"model":"Voice Model","input":"hello"}`)
+		}
+		if res.Code != http.StatusBadGateway {
+			t.Fatalf("case %d: status = %d, want 502: %s", i, res.Code, res.Body.String())
+		}
+		if code := errorCodeFromBody(t, res.Body.Bytes()); code != "provider_error" {
+			t.Errorf("case %d: code = %q, want provider_error", i, code)
+		}
+		if body := res.Body.String(); strings.Contains(body, "internal.example") || strings.Contains(body, "login") || strings.Contains(body, "secret") {
+			t.Errorf("case %d: provider content reached the caller: %s", i, body)
+		}
+	}
+	bal, err := in.server.wallet.Balance(t.Context(), nil, member.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.BalanceMicros != 1_000_000 || bal.ReservedMicros != 0 {
+		t.Errorf("wallet after rejections = balance %d reserved %d, want 1000000/0", bal.BalanceMicros, bal.ReservedMicros)
+	}
+	var holds int
+	if err := in.db.QueryRow(t.Context(), `SELECT COUNT(*) FROM wallet_holds WHERE user_id = ?`, member.userID).Scan(&holds); err != nil {
+		t.Fatal(err)
+	}
+	if holds != 0 {
+		t.Errorf("wallet_holds = %d, want 0", holds)
+	}
+	var count int
+	if err := in.db.QueryRow(t.Context(), `SELECT COUNT(*) FROM usage_records WHERE user_id = ? AND (credits != 0 OR cost_micros != 0)`, member.userID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Errorf("%d rejected calls were charged", count)
+	}
+}
+
+// A truncated upstream audio stream is recorded as a provider failure, charges
+// nothing, and does not leave the reservation behind.
+func TestAudioTruncatedStreamIsNotCharged(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	member := in.register("member", "a-good-password")
+	upstream := newAudioStub(t)
+	provider := createAudioProvider(t, in, admin, upstream)
+	createAudioModel(t, in, admin, provider, map[string]any{"supports_tts": true})
+	grantDefaultGroupWallet(t, in, 1)
+	in.enableAPI(admin)
+	token := in.mintKey(member)
+	fundWallet(t, in, member.userID, 1_000_000)
+
+	upstream.truncateReply(http.StatusOK, "audio/mpeg", "audio-bytes")
+	res := in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token, `{"model":"Voice Model","input":"hello"}`)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 headers already committed: %s", res.Code, res.Body.String())
+	}
+	bal, err := in.server.wallet.Balance(t.Context(), nil, member.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.BalanceMicros != 1_000_000 || bal.ReservedMicros != 0 {
+		t.Errorf("wallet after truncated stream = balance %d reserved %d, want 1000000/0", bal.BalanceMicros, bal.ReservedMicros)
+	}
+	var holds int
+	if err := in.db.QueryRow(t.Context(), `SELECT COUNT(*) FROM wallet_holds WHERE user_id = ?`, member.userID).Scan(&holds); err != nil {
+		t.Fatal(err)
+	}
+	if holds != 0 {
+		t.Errorf("wallet_holds after truncated stream = %d, want 0", holds)
+	}
+	var (
+		credits   float64
+		cost      int64
+		status    string
+		errorCode string
+	)
+	if err := in.db.QueryRow(t.Context(),
+		`SELECT credits, cost_micros, status, error_code FROM usage_records WHERE user_id = ?`, member.userID).
+		Scan(&credits, &cost, &status, &errorCode); err != nil {
+		t.Fatal(err)
+	}
+	if credits != 0 || cost != 0 || status != "error" || errorCode != "provider_error" {
+		t.Errorf("truncated usage row = credits %v cost %d status %q code %q, want zero/error/provider_error",
+			credits, cost, status, errorCode)
+	}
+
+	// The next call still succeeds with a clean balance.
+	upstream.reply(http.StatusOK, "audio/mpeg", "audio-bytes")
+	ok := in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token, `{"model":"Voice Model","input":"hello again"}`)
+	if ok.Code != http.StatusOK {
+		t.Fatalf("next speech call: %d %s", ok.Code, ok.Body.String())
+	}
+	bal, err = in.server.wallet.Balance(t.Context(), nil, member.userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.BalanceMicros != 900_000 || bal.ReservedMicros != 0 {
+		t.Errorf("wallet after recovery = balance %d reserved %d, want 900000/0", bal.BalanceMicros, bal.ReservedMicros)
+	}
 }

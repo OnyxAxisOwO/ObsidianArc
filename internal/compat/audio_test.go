@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -12,9 +13,14 @@ import (
 	"net/textproto"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/adapter"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/apikey"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/chat"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/group"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/model"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/provider"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/user"
 )
@@ -306,6 +312,11 @@ func TestAudioEndpointsValidateInputWithoutCallingUpstream(t *testing.T) {
 	tts := audioModel(t, fix, "tts-upstream", true, false)
 	asr := audioModel(t, fix, "whisper-upstream", false, true)
 	chatModel := fix.model
+	guardCalls := 0
+	fix.handlers.Guard = func(context.Context, user.User, model.Model, int) (func(), error) {
+		guardCalls++
+		return func() {}, nil
+	}
 
 	speech := func(body string) *httptest.ResponseRecorder {
 		return fix.do(t, http.MethodPost, "/v1/audio/speech", fix.token, body)
@@ -374,6 +385,19 @@ func TestAudioEndpointsValidateInputWithoutCallingUpstream(t *testing.T) {
 		t.Errorf("oversized transcriptions body: %d %s", w.Code, w.Body.String())
 	}
 
+	// A non-multipart transcription post is refused before any provider call.
+	wrongType := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", strings.NewReader(`{"model":"x"}`))
+	wrongType.Header.Set("Authorization", "Bearer "+fix.token)
+	wrongType.Header.Set("Content-Type", "application/json")
+	wrongResp := httptest.NewRecorder()
+	fix.mux.ServeHTTP(wrongResp, wrongType)
+	if wrongResp.Code != http.StatusBadRequest {
+		t.Errorf("wrong transcriptions content type: %d %s", wrongResp.Code, wrongResp.Body.String())
+	}
+
+	if guardCalls != 0 {
+		t.Errorf("refused calls reserved quota %d times, want 0", guardCalls)
+	}
 	if got := fix.upstream.received(); got != nil {
 		t.Errorf("refused calls reached the upstream: %v", got)
 	}
@@ -543,4 +567,308 @@ func TestModelsListingStillIncludesAudioModels(t *testing.T) {
 	if !seen[tts.ModelID] || !seen[asr.ModelID] {
 		t.Errorf("/v1/models listed %v, want both audio models %q and %q", payload.Data, tts.ModelID, asr.ModelID)
 	}
+}
+
+func TestAudioRejectsProviderNonAudioSuccessfulBody(t *testing.T) {
+	fix := newFixture(t)
+	tts := audioModel(t, fix, "tts-upstream", true, false)
+	asr := audioModel(t, fix, "whisper-upstream", false, true)
+
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+		transcribe  bool
+	}{
+		{"speech html login page", "text/html", "<html>login https://internal.example</html>", false},
+		{"speech json error envelope", "application/json", `{"error":{"message":"secret https://internal.example"}}`, false},
+		{"transcription html login page", "text/html", "<html>login https://internal.example</html>", true},
+	}
+	for _, tc := range cases {
+		fix.upstream.replyWithType(tc.contentType, tc.body)
+		var w *httptest.ResponseRecorder
+		if tc.transcribe {
+			w = postTranscription(t, fix, fix.token, asr.DisplayName, "", []byte("audio"), "a.wav", "audio/wav")
+		} else {
+			w = fix.do(t, http.MethodPost, "/v1/audio/speech", fix.token,
+				`{"model":"`+tts.DisplayName+`","input":"hello"}`)
+		}
+		if w.Code != http.StatusBadGateway || errorCode(t, w) != "provider_error" {
+			t.Errorf("%s: status %d body %s, want 502 provider_error", tc.name, w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "internal.example") || strings.Contains(w.Body.String(), "login") || strings.Contains(w.Body.String(), "secret") {
+			t.Errorf("%s: provider content reached the caller: %s", tc.name, w.Body.String())
+		}
+		records := fix.turns()
+		last := records[len(records)-1]
+		if last.Status != chat.StatusError || last.Credits != 0 || last.ErrorCode != "provider_error" {
+			t.Errorf("%s: record = %+v, want error/provider_error with no credits", tc.name, last)
+		}
+	}
+}
+
+func TestAudioEndpointsRefuseAnthropicProvider(t *testing.T) {
+	ctx := context.Background()
+	fix := newFixture(t)
+	anthropic, err := fix.providers.Create(ctx, provider.CreateInput{
+		Name: "Anthropic Audio", Kind: adapter.KindAnthropic,
+		BaseURL: fix.upstream.server.URL, APIKey: "sk-ant", Enabled: true,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tts, err := fix.models.Create(ctx, model.CreateInput{
+		ProviderID: anthropic.ID, ModelID: "tts-ant", DisplayName: "Anthropic TTS", Enabled: true,
+		Capabilities: model.Capabilities{SupportsTTS: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asr, err := fix.models.Create(ctx, model.CreateInput{
+		ProviderID: anthropic.ID, ModelID: "asr-ant", DisplayName: "Anthropic ASR", Enabled: true,
+		Capabilities: model.Capabilities{SupportsASR: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := fix.do(t, http.MethodPost, "/v1/audio/speech", fix.token,
+		`{"model":"`+tts.DisplayName+`","input":"hello"}`)
+	if w.Code != http.StatusBadRequest || errorCode(t, w) != "audio_unsupported" {
+		t.Errorf("anthropic speech: %d %s", w.Code, w.Body.String())
+	}
+	w = postTranscription(t, fix, fix.token, asr.DisplayName, "", []byte("audio"), "a.wav", "audio/wav")
+	if w.Code != http.StatusBadRequest || errorCode(t, w) != "audio_unsupported" {
+		t.Errorf("anthropic transcriptions: %d %s", w.Code, w.Body.String())
+	}
+	if got := fix.upstream.received(); got != nil {
+		t.Errorf("anthropic audio calls reached the upstream: %v", got)
+	}
+}
+
+func TestAudioEndpointsAuthMatrixAndRouting(t *testing.T) {
+	ctx := context.Background()
+	fix := newFixture(t)
+	tts := audioModel(t, fix, "tts-upstream", true, false)
+	speechBody := `{"model":"` + tts.DisplayName + `","input":"hello"}`
+
+	// Paused key.
+	keyRecord, pausedToken, err := fix.keys.IssueModels(ctx, fix.account.ID, "paused-audio", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused := true
+	if _, err := fix.keys.Update(ctx, fix.account.ID, keyRecord.ID, apikey.Update{Disabled: &paused}); err != nil {
+		t.Fatal(err)
+	}
+	if w := fix.do(t, http.MethodPost, "/v1/audio/speech", pausedToken, speechBody); w.Code != http.StatusUnauthorized || errorCode(t, w) != "api_key_paused" {
+		t.Errorf("paused key: %d %s", w.Code, w.Body.String())
+	}
+
+	// Banned account.
+	disabled, reason := user.StatusDisabled, "spam"
+	if _, err := fix.users.UpdateAdminFields(ctx, nil, fix.account.ID, user.AdminUpdate{
+		Status: &disabled, BanReason: &reason,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := fix.do(t, http.MethodPost, "/v1/audio/speech", fix.token, speechBody); w.Code != http.StatusForbidden || errorCode(t, w) != "account_banned" {
+		t.Errorf("banned user: %d %s", w.Code, w.Body.String())
+	}
+	active := user.StatusActive
+	if _, err := fix.users.UpdateAdminFields(ctx, nil, fix.account.ID, user.AdminUpdate{Status: &active}); err != nil {
+		t.Fatal(err)
+	}
+
+	// API restricted account.
+	if _, err := fix.users.UpdateAPIRestriction(ctx, nil, fix.account.ID, true, time.Now().Add(time.Hour).UnixMilli(), "review"); err != nil {
+		t.Fatal(err)
+	}
+	if w := fix.do(t, http.MethodPost, "/v1/audio/speech", fix.token, speechBody); w.Code != http.StatusForbidden || errorCode(t, w) != "api_restricted" {
+		t.Errorf("api restricted: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := fix.users.UpdateAPIRestriction(ctx, nil, fix.account.ID, true, time.Now().Add(-time.Minute).UnixMilli(), "review"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Group without API access.
+	enabled := false
+	if _, err := fix.groups.Update(ctx, nil, fix.openGroup.ID, group.Update{APIAccess: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	if w := fix.do(t, http.MethodPost, "/v1/audio/speech", fix.token, speechBody); w.Code != http.StatusUnauthorized || errorCode(t, w) != "invalid_api_key" {
+		t.Errorf("group without api access: %d %s", w.Code, w.Body.String())
+	}
+	enabled = true
+	if _, err := fix.groups.Update(ctx, nil, fix.openGroup.ID, group.Update{APIAccess: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := fix.upstream.received(); got != nil {
+		t.Fatalf("refused audio calls reached the upstream: %v", got)
+	}
+
+	// API name and a one-hop route resolve the same way they do for chat.
+	target, err := fix.models.Create(ctx, model.CreateInput{
+		ProviderID: fix.model.ProviderID, ModelID: "tts-upstream-target", DisplayName: "Target Voice",
+		Enabled: true, Capabilities: model.Capabilities{SupportsTTS: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := fix.models.Create(ctx, model.CreateInput{
+		ProviderID: fix.model.ProviderID, ModelID: "tts-source-upstream", DisplayName: "Source Voice",
+		APIName: "voice-alias", RouteToID: target.ID, Enabled: true,
+		Capabilities: model.Capabilities{SupportsTTS: true},
+		Weights:      model.Weights{Request: 3.5},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fix.upstream.replyWithType("audio/mpeg", "audio")
+	w := fix.do(t, http.MethodPost, "/v1/audio/speech", fix.token,
+		`{"model":"voice-alias","input":"hello"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("routed audio name: %d %s", w.Code, w.Body.String())
+	}
+	if sent := fix.upstream.received(); sent["model"] != target.ModelID {
+		t.Errorf("upstream model = %v, want route target %q", sent["model"], target.ModelID)
+	}
+	records := fix.turns()
+	if len(records) != 1 || records[0].Model.ID != source.ID || records[0].Credits != 3.5 {
+		t.Errorf("records = %+v, want the source row billed at 3.5", records)
+	}
+}
+
+func TestTranscriptionsForwardOnlyTheFirstFilePart(t *testing.T) {
+	fix := newFixture(t)
+	asr := audioModel(t, fix, "whisper-upstream", false, true)
+	fix.upstream.replyWithType("application/json", `{"text":"ok"}`)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	_ = writer.WriteField("model", asr.DisplayName)
+	for _, name := range []string{"first.wav", "second.wav"} {
+		part, err := writer.CreateFormFile("file", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte(name + "-bytes"))
+	}
+	_ = writer.Close()
+	req := httptest.NewRequest(http.MethodPost, "/v1/audio/transcriptions", &body)
+	req.Header.Set("Authorization", "Bearer "+fix.token)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	w := httptest.NewRecorder()
+	fix.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("transcriptions with two files: %d %s", w.Code, w.Body.String())
+	}
+
+	upstreamType := fix.upstream.receivedHeaders().Get("Content-Type")
+	_, params, err := mime.ParseMediaType(upstreamType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form, err := multipart.NewReader(strings.NewReader(fix.upstream.receivedRaw()), params["boundary"]).ReadForm(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer form.RemoveAll()
+	files := form.File["file"]
+	if len(files) != 1 {
+		t.Fatalf("upstream file parts = %d, want only the first", len(files))
+	}
+	if files[0].Filename != "first.wav" {
+		t.Errorf("upstream filename = %q, want first.wav", files[0].Filename)
+	}
+	f, err := files[0].Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(f)
+	_ = f.Close()
+	if string(got) != "first.wav-bytes" {
+		t.Errorf("upstream file bytes = %q, want first.wav-bytes", got)
+	}
+}
+
+func TestAudioStreamFailureClassification(t *testing.T) {
+	record := func(h *Handlers, w http.ResponseWriter, r *http.Request, body io.Reader) chat.TurnRecord {
+		var got chat.TurnRecord
+		h.OnTurn = func(_ context.Context, rec chat.TurnRecord) { got = rec }
+		resolved := model.Resolved{Model: model.Model{ID: "m", DisplayName: "Voice", Weights: model.Weights{Request: 2.5}}}
+		err := h.streamAudio(w, r, caller{account: user.User{ID: "u1"}}, resolved, "req-1", time.Now(),
+			&adapter.AudioResponse{ContentType: "audio/mpeg", Body: io.NopCloser(body)})
+		if err != nil {
+			t.Fatalf("streamAudio returned %v, want nil after committing the response", err)
+		}
+		return got
+	}
+
+	t.Run("normal success", func(t *testing.T) {
+		h := &Handlers{}
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		got := record(h, w, r, strings.NewReader("audio-bytes"))
+		if got.Status != chat.StatusOK || got.Credits != 2.5 || got.ErrorCode != "" {
+			t.Errorf("record = %+v, want ok with 2.5 credits", got)
+		}
+		if w.Body.String() != "audio-bytes" || w.Header().Get("Content-Type") != "audio/mpeg" {
+			t.Errorf("response = %q type %q", w.Body.String(), w.Header().Get("Content-Type"))
+		}
+	})
+
+	t.Run("write error is an abort", func(t *testing.T) {
+		h := &Handlers{}
+		w := &failingAudioWriter{}
+		r := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+		got := record(h, w, r, strings.NewReader("audio-bytes"))
+		if got.Status != chat.StatusAborted || got.ErrorCode != "cancelled" || got.Credits != 0 {
+			t.Errorf("record = %+v, want aborted/cancelled with no credits", got)
+		}
+	})
+
+	t.Run("provider read error stays an error even when the client cancelled", func(t *testing.T) {
+		h := &Handlers{}
+		w := httptest.NewRecorder()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		r := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil).WithContext(ctx)
+		reader := &failingAudioReader{}
+		got := record(h, w, r, reader)
+		if got.Status != chat.StatusError || got.ErrorCode != "provider_error" || got.Credits != 0 {
+			t.Errorf("record = %+v, want error/provider_error with no credits", got)
+		}
+	})
+}
+
+type failingAudioWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *failingAudioWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+	return w.header
+}
+
+func (w *failingAudioWriter) WriteHeader(status int) { w.status = status }
+
+func (w *failingAudioWriter) Write([]byte) (int, error) {
+	return 0, errors.New("client gone")
+}
+
+type failingAudioReader struct {
+	sent bool
+}
+
+func (r *failingAudioReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		return copy(p, "part"), nil
+	}
+	return 0, &adapter.Error{Kind: adapter.ErrorUpstream, Message: "provider detail"}
 }

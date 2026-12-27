@@ -32,15 +32,16 @@ import (
 // --- fixture ------------------------------------------------------------------
 
 type fixture struct {
-	db       *database.DB
-	mux      *http.ServeMux
-	handlers *Handlers
-	settings *settings.Service
-	models   *model.Store
-	groups   *group.Store
-	keys     *apikey.Store
-	users    *user.Store
-	upstream *stubUpstream
+	db        *database.DB
+	mux       *http.ServeMux
+	handlers  *Handlers
+	settings  *settings.Service
+	providers *provider.Store
+	models    *model.Store
+	groups    *group.Store
+	keys      *apikey.Store
+	users     *user.Store
+	upstream  *stubUpstream
 
 	openGroup group.Group
 	account   user.User
@@ -260,10 +261,19 @@ func newFixture(t *testing.T) *fixture {
 	}
 
 	f := &fixture{
-		db:       db,
-		settings: set, models: models, groups: groups, keys: keys, users: users,
-		upstream: upstream, openGroup: openGroup, account: account,
-		token: token, admin: adminToken, model: modelRecord,
+		db:        db,
+		settings:  set,
+		providers: providers,
+		models:    models,
+		groups:    groups,
+		keys:      keys,
+		users:     users,
+		upstream:  upstream,
+		openGroup: openGroup,
+		account:   account,
+		token:     token,
+		admin:     adminToken,
+		model:     modelRecord,
 	}
 
 	handlers := NewHandlers(set, users, groups, models, keys,

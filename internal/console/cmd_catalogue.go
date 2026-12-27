@@ -515,6 +515,8 @@ func init() {
 			{Name: "--supports-tools", Hint: Text{EN: "bool", ZH: "布尔值"}, Value: "BOOL"},
 			{Name: "--supports-image-gen", Hint: Text{EN: "bool", ZH: "布尔值"}, Value: "BOOL"},
 			{Name: "--supports-chat-image-gen", Hint: Text{EN: "bool", ZH: "布尔值"}, Value: "BOOL"},
+			{Name: "--supports-tts", Hint: Text{EN: "bool", ZH: "布尔值"}, Value: "BOOL"},
+			{Name: "--supports-asr", Hint: Text{EN: "bool", ZH: "布尔值"}, Value: "BOOL"},
 			{Name: "--emulate-tools", Hint: Text{EN: "write tools into the prompt", ZH: "把工具写进提示词"}, Value: "BOOL"},
 			{Name: "--request-override", Hint: Text{EN: "JSON string for request body overrides", ZH: "请求体覆写的 JSON 字符串"}, Value: "JSON"},
 		}

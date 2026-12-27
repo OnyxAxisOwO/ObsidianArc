@@ -263,14 +263,17 @@ func New(ctx context.Context, deps Deps) (*Server, error) {
 			micros  int64
 		)
 		if pictures > 0 {
-			// An image call records zero text tokens and is billed once per
-			// returned picture using the model's per-request fee (Request in
-			// legacy mode or RequestPrice in per_million mode). Using
-			// ReservationEstimateFor would wrongly include DefaultMaxOutput
-			// text tokens and output token cost on every picture.
-			perImage := chosen.CalculateCost(adapter.Usage{}, groupMult)
-			credits = perImage.Credits * float64(pictures)
-			micros = perImage.CostMicros * int64(pictures)
+			// An image or audio call records zero text tokens and is billed once
+			// per unit using the model's per-request fee (Request in legacy mode
+			// or RequestPrice in per_million mode). Using ReservationEstimateFor
+			// would wrongly include DefaultMaxOutput text tokens and output token
+			// cost on every unit. The arithmetic matches settlement: price one
+			// unit at 1x, multiply by the count and group multiplier, then round
+			// once through UnitsToMicros, so a hold and its settlement agree to
+			// the micro even with fractional prices and multipliers.
+			perUnit := chosen.CalculateCost(adapter.Usage{}, 1)
+			credits = perUnit.Credits * float64(pictures) * groupMult
+			micros = model.UnitsToMicros(credits)
 		} else {
 			hint := quota.EstimateHintFrom(ctx)
 			tokens, credits, micros = chosen.ReservationEstimateFor(hint.PromptTokens, hint.MaxOutputTokens, hint.ReasoningBudget, groupMult)

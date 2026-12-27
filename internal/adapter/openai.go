@@ -1077,30 +1077,28 @@ func (openAIAdapter) GenerateImage(ctx context.Context, client *http.Client, p P
 	return out, nil
 }
 
-// imageEditForm encodes an edit request the way that endpoint takes it:
-
-// Speech sends a text-to-speech request as JSON. The caller's fields are
-// forwarded as sent, with only the model replaced by the operator's upstream
-// identifier; the audio answer stays streamed through AudioResponse.Body.
+// Speech sends a text-to-speech request as JSON. Fields stays raw so parameters
+// this build does not model (and large integers) cross the gateway untouched;
+// only model is replaced, by the operator's upstream identifier.
 func (openAIAdapter) Speech(ctx context.Context, client *http.Client, p Provider, req SpeechRequest) (*AudioResponse, error) {
 	endpoint := speechEndpoint(p.BaseURL)
-	body := make(map[string]any, len(req.Fields)+1)
+	body := make(map[string]json.RawMessage, len(req.Fields)+1)
 	for key, raw := range req.Fields {
 		if key == "model" {
 			continue
 		}
-		var value any
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return nil, &Error{Kind: ErrorInvalidRequest, Message: "Could not encode the request.", cause: err}
-		}
-		body[key] = value
+		body[key] = raw
 	}
-	body["model"] = req.Model
+	model, err := json.Marshal(req.Model)
+	if err != nil {
+		return nil, &Error{Kind: ErrorInvalidRequest, Message: "Could not encode the request.", cause: err}
+	}
+	body["model"] = model
 	response, err := postJSON(ctx, client, p, endpoint, body)
 	if err != nil {
 		return nil, err
 	}
-	return audioResponse(p, endpoint, response)
+	return audioResponse(p, endpoint, response, isSpeechResponseType)
 }
 
 // Transcribe forwards a multipart transcription form, keeping the caller's
@@ -1115,16 +1113,57 @@ func (openAIAdapter) Transcribe(ctx context.Context, client *http.Client, p Prov
 	if err != nil {
 		return nil, err
 	}
-	return audioResponse(p, endpoint, response)
+	return audioResponse(p, endpoint, response, isTranscriptionResponseType)
 }
 
-func audioResponse(p Provider, endpoint string, response *http.Response) (*AudioResponse, error) {
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+// isSpeechResponseType accepts audio bytes and the generic binary type some
+// compatible servers send instead. Text, HTML and JSON are refused: a login
+// page or error envelope must never be relayed and billed as speech.
+func isSpeechResponseType(mediaType string) bool {
+	return strings.HasPrefix(mediaType, "audio/") || mediaType == "application/octet-stream"
+}
+
+// isTranscriptionResponseType accepts the JSON document or plain-text
+// transcript OpenAI's transcription endpoint returns.
+func isTranscriptionResponseType(mediaType string) bool {
+	return mediaType == "application/json" || mediaType == "text/plain"
+}
+
+// audioResponse keeps the provider's answer from being relayed and billed
+// without checking what it is: only HTTP 200 with the endpoint's expected media
+// type is an answer. Any other status is classified as an upstream failure, and
+// any other successful status or content type is an upstream error so the
+// caller gets a neutral envelope instead of provider content.
+func audioResponse(p Provider, endpoint string, response *http.Response, accept func(string) bool) (*AudioResponse, error) {
+	if response.StatusCode != http.StatusOK {
 		defer response.Body.Close()
+		if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
+			return nil, &Error{Kind: ErrorUpstream, Status: response.StatusCode,
+				Message: fmt.Sprintf("The provider answered HTTP %d instead of 200.", response.StatusCode)}
+		}
 		return nil, classifyHTTP(p, endpoint, response.StatusCode,
 			response.Header.Get("Retry-After"), readErrorBody(response), false)
 	}
-	return &AudioResponse{ContentType: response.Header.Get("Content-Type"), Body: response.Body}, nil
+	contentType := response.Header.Get("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil || !accept(mediaType) {
+		_ = response.Body.Close()
+		return nil, &Error{Kind: ErrorUpstream, Status: response.StatusCode,
+			Message: fmt.Sprintf("The provider answered with an unexpected content type %q.", contentType)}
+	}
+	return &AudioResponse{ContentType: contentType, Body: response.Body}, nil
+}
+
+// RFC 7578 expects the part's filename in a plain quoted parameter. mime.
+// FormatMediaType moves non-ASCII names into filename*= alone, which strict
+// upstreams ignore and then lose the extension; keep filename= present with
+// raw UTF-8 and escape quotes/backslashes while dropping line breaks so a
+// filename cannot split the part header.
+var formDispositionEscaper = strings.NewReplacer("\\", "\\\\", `"`, `\"`, "\r", "", "\n", "")
+
+func formDisposition(name, filename string) string {
+	return fmt.Sprintf(`form-data; name="%s"; filename="%s"`,
+		formDispositionEscaper.Replace(name), formDispositionEscaper.Replace(filename))
 }
 
 func transcriptionForm(req TranscriptionRequest) (string, []byte, error) {
@@ -1148,14 +1187,8 @@ func transcriptionForm(req TranscriptionRequest) (string, []byte, error) {
 	if fieldName == "" {
 		fieldName = "file"
 	}
-	disposition := mime.FormatMediaType("form-data", map[string]string{
-		"name": fieldName, "filename": req.File.Filename,
-	})
-	if disposition == "" {
-		return encodeErr(fmt.Errorf("invalid filename for multipart part"))
-	}
 	headers := make(textproto.MIMEHeader)
-	headers.Set("Content-Disposition", disposition)
+	headers.Set("Content-Disposition", formDisposition(fieldName, req.File.Filename))
 	contentType := req.File.ContentType
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -1174,6 +1207,7 @@ func transcriptionForm(req TranscriptionRequest) (string, []byte, error) {
 	return form.FormDataContentType(), buffer.Bytes(), nil
 }
 
+// imageEditForm encodes an edit request the way that endpoint takes it:
 // multipart, with the pictures as file parts.
 //
 // Deliberately without `response_format`: the current image models reject the

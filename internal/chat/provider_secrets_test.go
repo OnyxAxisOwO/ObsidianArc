@@ -46,7 +46,7 @@ func TestProviderDiagnosticsDoNotReachTheChatOrTranscript(t *testing.T) {
 func TestDescribeDoesNotExposeProviderDiagnostics(t *testing.T) {
 	for _, kind := range []adapter.ErrorKind{
 		adapter.ErrorAuth, adapter.ErrorRateLimit, adapter.ErrorInvalidRequest,
-		adapter.ErrorImagesUnsupported, adapter.ErrorRefusal, adapter.ErrorUpstream, adapter.ErrorNetwork,
+		adapter.ErrorImagesUnsupported, adapter.ErrorAudioUnsupported, adapter.ErrorRefusal, adapter.ErrorUpstream, adapter.ErrorNetwork,
 	} {
 		_, message := Describe(&adapter.Error{Kind: kind, Message: "private diagnostic"})
 		if strings.Contains(message, "private diagnostic") {
