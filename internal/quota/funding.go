@@ -2,6 +2,7 @@ package quota
 
 import (
 	"context"
+	"math"
 	"sync"
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/bonus"
@@ -37,11 +38,57 @@ type ledgerKey struct{}
 type ledger struct {
 	mu      sync.Mutex
 	pending []*funding
+	// groupMultiplier is the multiplier the request is priced with. Settlement
+	// reads it instead of the group row, which an operator can edit while the
+	// turn is in flight. One snapshot is kept per request: current server flows
+	// make at most one reservation/turn per request, and a future multi-turn
+	// handler should attach the multiplier per funding instead.
+	groupMultiplier    float64
+	groupMultiplierSet bool
 }
 
 // WithLedger is the context a request runs in.
 func WithLedger(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ledgerKey{}, &ledger{})
+}
+
+func validGroupMultiplier(mult float64) bool {
+	return mult > 0 && !math.IsInf(mult, 0)
+}
+
+// RememberGroupMultiplier freezes the group billing multiplier the request is
+// priced with in that request's ledger. The guard calls it before ReserveFor
+// so reservation and settlement read the same value. Non-positive or
+// non-finite values are ignored: they cannot price a reservation and must not
+// become a snapshot.
+func RememberGroupMultiplier(ctx context.Context, mult float64) {
+	if !validGroupMultiplier(mult) {
+		return
+	}
+	l, ok := ctx.Value(ledgerKey{}).(*ledger)
+	if !ok {
+		return
+	}
+	l.mu.Lock()
+	l.groupMultiplier = mult
+	l.groupMultiplierSet = true
+	l.mu.Unlock()
+}
+
+// GroupMultiplier returns the multiplier frozen for this request, if its
+// ledger carries one. A request without a ledger or a snapshot reports false
+// so settlement can fall back to the live group row.
+func GroupMultiplier(ctx context.Context) (float64, bool) {
+	l, ok := ctx.Value(ledgerKey{}).(*ledger)
+	if !ok {
+		return 0, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.groupMultiplierSet || !validGroupMultiplier(l.groupMultiplier) {
+		return 0, false
+	}
+	return l.groupMultiplier, true
 }
 
 // noted files the funding of a reservation, if it has any and there is a
