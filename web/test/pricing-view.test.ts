@@ -15,6 +15,7 @@ const SQUARE: PricingResponse = {
       api_name: 'alpha-model', display_name: 'Alpha Model', description: 'Reasons well', avatar: '', usable: true,
       supports_reasoning: true, supports_images: false, supports_vision: false, supports_tools: true,
       supports_image_gen: false, supports_chat_image_gen: false, context_window: 128000, max_output_tokens: 4096,
+      group_names: ['Default', 'Slow'],
       endpoints: ['/v1/chat/completions', '/v1/messages', '/v1/responses'],
       pricing: {
         mode: 'per_million',
@@ -25,6 +26,7 @@ const SQUARE: PricingResponse = {
       api_name: 'legacy-model', display_name: 'Legacy Model', description: 'Old weights', avatar: '', usable: true,
       supports_reasoning: false, supports_images: false, supports_vision: false, supports_tools: false,
       supports_image_gen: false, supports_chat_image_gen: false, context_window: 32000, max_output_tokens: 2048,
+      group_names: ['Default', 'Slow'],
       endpoints: ['/v1/chat/completions'],
       pricing: { mode: 'legacy', legacy: { request: 0.5, input_per_1k: 0.002, output_per_1k: 0.006, reasoning_per_1k: 0.006 } },
     },
@@ -38,6 +40,7 @@ const TIERED: PricingResponse = {
     api_name: 'tiered-model', display_name: 'Tiered Model', description: 'Bracketed', avatar: '', usable: true,
     supports_reasoning: false, supports_images: false, supports_vision: false, supports_tools: false,
     supports_image_gen: false, supports_chat_image_gen: false, context_window: 1000000, max_output_tokens: 4096,
+    group_names: ['Default', 'Slow'],
     endpoints: ['/v1/chat/completions'],
     pricing: {
       mode: 'per_million', tiered: true, tier_mode: 'flat',
@@ -54,6 +57,23 @@ const TIERED: PricingResponse = {
       ],
     },
   }],
+  groups: [{ name: 'Default', billing_multiplier: 1 }, { name: 'Slow', billing_multiplier: 0.5 }],
+  default_group: 'Default',
+};
+
+const GROUPED: PricingResponse = {
+  models: [
+    { ...SQUARE.models[0]!, api_name: 'public-a', display_name: 'Public A', group_names: ['Default', 'Slow'] },
+    { ...TIERED.models[0]!, api_name: 'tiered-t', display_name: 'Tiered T', group_names: ['Default', 'Slow'] },
+    {
+      ...SQUARE.models[0]!, api_name: 'img-openai', display_name: 'Image OpenAI', supports_image_gen: true,
+      group_names: ['Default'],
+      pricing: {
+        mode: 'per_million',
+        per_million: { input_per_m: 4, output_per_m: 20, thinking_per_m: 20, cache_read_per_m: 4, cache_write_per_m: 4, cache_write_1h_per_m: 4, request_price: 0.5 },
+      },
+    },
+  ],
   groups: [{ name: 'Default', billing_multiplier: 1 }, { name: 'Slow', billing_multiplier: 0.5 }],
   default_group: 'Default',
 };
@@ -191,6 +211,60 @@ describe('the model square page', () => {
     expect(ratesOf(cardNamed('Legacy Model'))).toEqual({
       Input: '1', Output: '3', Thinking: '3', 'Per request': '0.25',
     });
+  });
+
+  it('filters cards to the selected group reachable models and keeps its multiplier', async () => {
+    await mountPricing(GROUPED);
+    expect(cards().map((card) => card.querySelector('.oa-pricing-card-name')?.textContent)).toEqual([
+      'Public A', 'Tiered T', 'Image OpenAI',
+    ]);
+    expect(ratesOf(cardNamed('Image OpenAI'))[t('pricingPerImage')]).toBe('0.5');
+
+    chipNamed('Slow').click();
+    await nextTick();
+    expect(cards().map((card) => card.querySelector('.oa-pricing-card-name')?.textContent)).toEqual([
+      'Public A', 'Tiered T',
+    ]);
+    expect(cards().some((card) => card.textContent?.includes('Image OpenAI'))).toBe(false);
+    expect(ratesOf(cardNamed('Public A')).Input).toBe('2');
+    expect(rateGroups(cardNamed('Tiered T'))[0]?.rates.Input).toBe('5');
+
+    // Search intersects with the selected group; clearing filters keeps the
+    // group selection and its reachable cards.
+    const search = host.querySelector<HTMLInputElement>('.oa-pricing-search input')!;
+    search.value = 'image';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    await nextTick();
+    expect(cards()).toHaveLength(0);
+    expect(host.textContent).toContain(t('pricingEmpty'));
+    host.querySelector<HTMLButtonElement>('.oa-pricing-state .oa-pricing-btn')!.click();
+    await nextTick();
+    expect(search.value).toBe('');
+    expect(cards().map((card) => card.querySelector('.oa-pricing-card-name')?.textContent)).toEqual([
+      'Public A', 'Tiered T',
+    ]);
+
+    chipNamed('Default').click();
+    await nextTick();
+    expect(cards()).toHaveLength(3);
+    expect(ratesOf(cardNamed('Image OpenAI'))[t('pricingPerImage')]).toBe('0.5');
+  });
+
+  it('shows the normal empty state without a clear button when only the group excludes every model', async () => {
+    await mountPricing({
+      ...SQUARE,
+      models: SQUARE.models.map((model) => ({ ...model, group_names: ['Default'] })),
+    });
+    expect(cards()).toHaveLength(2);
+    chipNamed('Slow').click();
+    await nextTick();
+    expect(cards()).toHaveLength(0);
+    expect(host.textContent).toContain(t('pricingEmpty'));
+    expect(host.textContent).not.toContain(t('pricingEmptyCatalogue'));
+    expect(host.querySelector('.oa-pricing-state .oa-pricing-btn')).toBeNull();
+    chipNamed('Default').click();
+    await nextTick();
+    expect(cards()).toHaveLength(2);
   });
 
   it('renders every resolved pricing tier and scales each bracket by the group multiplier', async () => {
@@ -414,6 +488,7 @@ describe('the model square page', () => {
     adopt(makeAccount({ username: 'ada', nickname: 'Ada' }));
     await mountPricing({
       ...SQUARE,
+      models: SQUARE.models.map((model) => ({ ...model, group_names: ['Default', 'Slow', 'Staff'] })),
       groups: [{ name: 'Default', billing_multiplier: 1 }],
       current_group: { name: 'Staff', billing_multiplier: 0.25 },
     });
@@ -423,6 +498,29 @@ describe('the model square page', () => {
     expect(host.querySelectorAll('.oa-pricing-chips').item(0)?.querySelectorAll('.oa-pricing-chip')).toHaveLength(2);
     expect(host.textContent).toContain(`${t('pricingYourGroup')}: Staff (0.25x)`);
     expect(ratesOf(cardNamed('Alpha Model')).Input).toBe('1');
+  });
+
+  it('shows every card for an administrator whose own group was appended to each model', async () => {
+    adopt(makeAccount({ username: 'ada', nickname: 'Ada' }));
+    const adminSquare: PricingResponse = {
+      ...GROUPED,
+      current_group: { name: 'Staff', billing_multiplier: 0.25 },
+      models: GROUPED.models.map((model) => ({
+        ...model,
+        group_names: model.api_name === 'img-openai' ? ['Default', 'Staff'] : ['Default', 'Slow', 'Staff'],
+      })),
+    };
+    await mountPricing(adminSquare);
+
+    expect(chipNamed('Staff').getAttribute('aria-pressed')).toBe('true');
+    expect(cards()).toHaveLength(3);
+    expect(ratesOf(cardNamed('Public A')).Input).toBe('1');
+    expect(ratesOf(cardNamed('Image OpenAI'))[t('pricingPerImage')]).toBe('0.125');
+    chipNamed('Slow').click();
+    await nextTick();
+    expect(cards().map((card) => card.querySelector('.oa-pricing-card-name')?.textContent)).toEqual([
+      'Public A', 'Tiered T',
+    ]);
   });
 
   it('falls back to the default group and hides the note when the current group has no name', async () => {

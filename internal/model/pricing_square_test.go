@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/adapter"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/group"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/provider"
 )
 
@@ -238,14 +239,17 @@ func TestSquareModelPublicIdentityAndViewOnlyCopyableRef(t *testing.T) {
 	unaliased := toSquareModel(Model{
 		ID: rowID, ModelID: "vendor/upstream-model", DisplayName: "Friendly", Usable: true,
 		ProviderKind: adapter.KindOpenAI,
-	}, 1, adapter.KindOpenAI)
+	}, 1, adapter.KindOpenAI, []string{"Default"})
+	if !reflect.DeepEqual(unaliased.GroupNames, []string{"Default"}) {
+		t.Fatalf("unaliased group_names = %v, want [Default]", unaliased.GroupNames)
+	}
 	if unaliased.APIName != "vendor/upstream-model" {
 		t.Fatalf("unaliased api_name = %q, want the model id fallback", unaliased.APIName)
 	}
 	aliased := toSquareModel(Model{
 		ID: rowID, ModelID: "vendor/upstream-model", APIName: "public-alias", DisplayName: "Friendly", Usable: true,
 		ProviderKind: adapter.KindOpenAI,
-	}, 1, adapter.KindOpenAI)
+	}, 1, adapter.KindOpenAI, nil)
 	if aliased.APIName != "public-alias" {
 		t.Fatalf("aliased api_name = %q, want public-alias", aliased.APIName)
 	}
@@ -255,7 +259,10 @@ func TestSquareModelPublicIdentityAndViewOnlyCopyableRef(t *testing.T) {
 		ID: rowID, ModelID: "vendor/upstream-model", DisplayName: "View Only",
 		Description: "Visible without use permission", Usable: false,
 		Pricing: Pricing{PricingMode: PricingLegacy},
-	}, 1, adapter.KindOpenAI)
+	}, 1, adapter.KindOpenAI, []string{"Default", "Slow"})
+	if !reflect.DeepEqual(viewOnly.GroupNames, []string{"Default", "Slow"}) {
+		t.Fatalf("view-only group_names = %v, want [Default Slow]", viewOnly.GroupNames)
+	}
 	if viewOnly.APIName != "" {
 		t.Fatalf("view-only api_name = %q, want empty", viewOnly.APIName)
 	}
@@ -378,6 +385,143 @@ func TestRouteProviderKindsLooksUpUniqueTargetsInOneQuery(t *testing.T) {
 		t.Fatalf("route provider kinds = %+v, want %+v (disabled provider and missing ids absent)", kinds, want)
 	}
 	empty, err := f.models.RouteProviderKinds(ctx, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty lookup = %+v / %v, want an empty map and no error", empty, err)
+	}
+}
+func TestSquareGroupNamesPerModelFollowPublishedGroups(t *testing.T) {
+	groups := []group.Group{
+		{ID: "g1", Name: "Default", AllowAllModels: true, SortOrder: 0},
+		{ID: "g2", Name: "Viewers", AllowAllModels: false, SortOrder: 1},
+		{ID: "g3", Name: "Slow", AllowAllModels: false, SortOrder: 2},
+		{ID: "g4", Name: "Unrelated", AllowAllModels: false, SortOrder: 3},
+		{ID: "g5", Name: "Staff", AllowAllModels: false, SortOrder: 4},
+	}
+	records := []Model{
+		{ID: "m-public", DisplayName: "Public A", Usable: true},
+		{ID: "m-view", DisplayName: "View T", Usable: false},
+		{ID: "m-img", DisplayName: "Image", Usable: true},
+		{ID: "m-none", DisplayName: "Unreachable", Usable: false},
+	}
+	grants := map[string][]string{
+		"m-public": {"g2", "g3"}, // Viewers(view) + Slow(use)
+		"m-view":   {"g3"},       // Slow has a view-only grant
+		"m-img":    {},           // only the allow_all Default group reaches it
+	}
+	published := map[string]bool{"Default": true, "Viewers": true, "Slow": true, "Staff": true}
+
+	names := squareGroupNames(records, groups, grants, published, "")
+	want := map[string][]string{
+		"m-public": {"Default", "Viewers", "Slow"},
+		"m-view":   {"Default", "Slow"},
+		"m-img":    {"Default"},
+		// The allow_all group reaches every listed row; the unpublished
+		// Unrelated group never appears on any model.
+		"m-none": {"Default"},
+	}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("group names = %+v, want %+v (unpublished Unrelated omitted)", names, want)
+	}
+
+	// A signed-in administrator reaches every listed row even when their own
+	// group has no grant; its name is appended once to every model.
+	adminNames := squareGroupNames(records, groups, grants, published, "Staff")
+	adminWant := map[string][]string{
+		"m-public": {"Default", "Viewers", "Slow", "Staff"},
+		"m-view":   {"Default", "Slow", "Staff"},
+		"m-img":    {"Default", "Staff"},
+		"m-none":   {"Default", "Staff"},
+	}
+	if !reflect.DeepEqual(adminNames, adminWant) {
+		t.Fatalf("admin group names = %+v, want %+v", adminNames, adminWant)
+	}
+	// An admin whose group already reaches the model through a grant or
+	// allow_all_models does not get a duplicate entry.
+	already := squareGroupNames(records, groups, grants, published, "Slow")
+	for _, name := range already["m-public"] {
+		count := 0
+		for _, candidate := range already["m-public"] {
+			if candidate == name {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("admin appended duplicate %q in %v", name, already["m-public"])
+		}
+	}
+	if got := already["m-img"]; !reflect.DeepEqual(got, []string{"Default", "Slow"}) {
+		t.Fatalf("admin Slow group on m-img = %v, want [Default Slow]", got)
+	}
+}
+
+func TestModelGroupIDsLooksUpListedModelsInOneQuery(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	providerRecord := f.provider(t, "Example")
+	first := f.model(t, providerRecord.ID, "first")
+	second := f.model(t, providerRecord.ID, "second")
+	third := f.model(t, providerRecord.ID, "third")
+	viewers, err := f.groups.Create(ctx, nil, group.CreateInput{Name: "Viewers"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow, err := f.groups.Create(ctx, nil, group.CreateInput{Name: "Slow"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated, err := f.groups.Create(ctx, nil, group.CreateInput{Name: "Unrelated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.models.SetGroupModels(ctx, nil, viewers.ID, []GroupGrant{
+		{ModelID: first.ID, Access: AccessView},
+		{ModelID: second.ID, Access: AccessUse},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.models.SetGroupModels(ctx, nil, slow.ID, []GroupGrant{
+		{ModelID: first.ID, Access: AccessUse},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.models.SetGroupModels(ctx, nil, unrelated.ID, []GroupGrant{
+		{ModelID: third.ID, Access: AccessUse},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := f.models.ModelGroupIDs(ctx, []string{first.ID, second.ID, first.ID, "01ARZ3NDEKTSV4RRFFQ69G5FAV"})
+	if err != nil {
+		t.Fatalf("ModelGroupIDs: %v", err)
+	}
+	sortStrings := func(values []string) []string {
+		out := append([]string(nil), values...)
+		for i := 0; i < len(out); i++ {
+			for j := i + 1; j < len(out); j++ {
+				if out[j] < out[i] {
+					out[i], out[j] = out[j], out[i]
+				}
+			}
+		}
+		return out
+	}
+	for modelID, values := range got {
+		got[modelID] = sortStrings(values)
+	}
+	wantFirst := sortStrings([]string{viewers.ID, slow.ID})
+	if !reflect.DeepEqual(got[first.ID], wantFirst) {
+		t.Fatalf("first grants = %v, want %v", got[first.ID], wantFirst)
+	}
+	if !reflect.DeepEqual(got[second.ID], []string{viewers.ID}) {
+		t.Fatalf("second grants = %v, want [viewers]", got[second.ID])
+	}
+	if _, ok := got[third.ID]; ok {
+		t.Fatalf("third was not listed but appeared in %+v", got)
+	}
+	if _, ok := got["01ARZ3NDEKTSV4RRFFQ69G5FAV"]; ok {
+		t.Fatalf("missing model appeared in %+v", got)
+	}
+	empty, err := f.models.ModelGroupIDs(ctx, nil)
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("empty lookup = %+v / %v, want an empty map and no error", empty, err)
 	}

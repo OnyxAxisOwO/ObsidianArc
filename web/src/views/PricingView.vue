@@ -17,6 +17,7 @@ import { compactNumber } from '@/lib/format';
 import {
   applyGroupMultiplier,
   filterModels,
+  filterModelsByGroup,
   formatMultiplier,
   formatPrice,
   groupMultiplier,
@@ -93,8 +94,12 @@ const groups = computed<PricingGroup[]>(() => {
 });
 const currentGroup = computed(() => square.value?.current_group ?? null);
 const multiplier = computed(() => groupMultiplier(groups.value, selectedGroup.value));
-const visible = computed(() => filterModels(square.value?.models ?? [], query.value, selectedCaps.value));
+const visible = computed(() => filterModelsByGroup(
+  filterModels(square.value?.models ?? [], query.value, selectedCaps.value),
+  selectedGroup.value,
+));
 const hasFilters = computed(() => query.value.trim() !== '' || selectedCaps.value.length > 0);
+const catalogueEmpty = computed(() => (square.value?.models ?? []).length === 0);
 
 interface GroupRates {
   input: number;
@@ -366,8 +371,8 @@ onMounted(() => { void load(); });
           </article>
         </div>
         <div v-else class="oa-pricing-state">
-          <p>{{ hasFilters ? t('pricingEmpty') : t('pricingEmptyCatalogue') }}</p>
-          <button v-if="hasFilters" type="button" class="oa-pricing-btn" @click="clearFilters">
+          <p>{{ catalogueEmpty ? t('pricingEmptyCatalogue') : t('pricingEmpty') }}</p>
+          <button v-if="hasFilters && !catalogueEmpty" type="button" class="oa-pricing-btn" @click="clearFilters">
             {{ t('pricingClearFilters') }}
           </button>
         </div>

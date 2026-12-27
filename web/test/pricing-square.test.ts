@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyGroupMultiplier,
   filterModels,
+  filterModelsByGroup,
   formatMultiplier,
   formatPrice,
   groupMultiplier,
@@ -232,6 +233,21 @@ describe('filterModels', () => {
     expect(filterModels([viewOnly], 'undefined')).toEqual([]);
     expect(filterModels([viewOnly], 'view only')).toHaveLength(1);
     expect(filterModels([viewOnly], 'permission')).toHaveLength(1);
+  });
+
+  it('filters by a group chip using the model reachable group names', () => {
+    const publicA = model({ api_name: 'public-a', display_name: 'Public A', group_names: ['Default', 'Slow'] });
+    const img = model({ api_name: 'img-openai', display_name: 'Image OpenAI', supports_image_gen: true, group_names: ['Default'] });
+    const noGroups = model({ api_name: 'no-groups', display_name: 'No Groups' });
+    delete noGroups.group_names;
+    const rows = [publicA, img, noGroups];
+
+    expect(filterModelsByGroup(rows, '').map((entry) => entry.api_name)).toEqual(['public-a', 'img-openai', 'no-groups']);
+    expect(filterModelsByGroup(rows, 'Default').map((entry) => entry.api_name)).toEqual(['public-a', 'img-openai']);
+    expect(filterModelsByGroup(rows, 'Slow').map((entry) => entry.api_name)).toEqual(['public-a']);
+    // Search/capability filters intersect with the selected group's rows.
+    expect(filterModelsByGroup(filterModels(rows, 'img'), 'Slow')).toEqual([]);
+    expect(filterModelsByGroup(filterModels(rows, 'public'), 'Slow').map((entry) => entry.api_name)).toEqual(['public-a']);
   });
 
   it('combines capability filters with AND semantics', () => {

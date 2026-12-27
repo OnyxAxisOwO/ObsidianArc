@@ -1455,6 +1455,39 @@ func (s *Store) AllGroupGrants(ctx context.Context, q database.Queryer) (map[str
 	return out, rows.Err()
 }
 
+// ModelGroupIDs returns, for each listed model id, the ids of groups with an
+// explicit group_models row (use or view). It is one query over every listed
+// model so a listing never issues a lookup per model.
+func (s *Store) ModelGroupIDs(ctx context.Context, modelIDs []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if len(modelIDs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(modelIDs)), ", ")
+	args := make([]any, 0, len(modelIDs)+2)
+	for _, id := range modelIDs {
+		args = append(args, id)
+	}
+	args = append(args, AccessUse, AccessView)
+	rows, err := s.db.Query(ctx,
+		`SELECT model_id, group_id FROM group_models WHERE model_id IN (`+placeholders+`) AND access IN (?, ?)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("model: model group ids: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var modelID, groupID string
+		if err := rows.Scan(&modelID, &groupID); err != nil {
+			return nil, fmt.Errorf("model: model group ids scan: %w", err)
+		}
+		out[modelID] = append(out[modelID], groupID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("model: model group ids: %w", err)
+	}
+	return out, nil
+}
+
 // SetGroupModels replaces a group's grants wholesale. A nil q runs it in its
 // own transaction; a caller that has just written the group passes its
 // transaction, so the group and its grants commit or roll back together. A

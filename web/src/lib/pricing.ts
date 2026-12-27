@@ -68,6 +68,8 @@ export interface PricingModel {
   context_window: number;
   max_output_tokens: number;
   reasoning_tiers?: { id: string; name: string }[];
+  /** Published groups that can reach this model, for the group switcher. */
+  group_names?: string[];
   endpoints: string[];
   pricing: PricingQuote;
 }
@@ -251,6 +253,14 @@ export function filterModels(
     }
     return capabilities.every((capability) => hasCapability(model, capability));
   });
+}
+
+// The group chip selects a group as well as its multiplier: only models that
+// group can reach are cards in that view. An empty group name keeps every row
+// (the no-group filter), while a named group needs an explicit group_names hit.
+export function filterModelsByGroup(models: readonly PricingModel[], groupName: string): PricingModel[] {
+  if (!groupName) return [...models];
+  return models.filter((model) => (model.group_names ?? []).includes(groupName));
 }
 
 export function initialGroupName(response: PricingResponse): string {

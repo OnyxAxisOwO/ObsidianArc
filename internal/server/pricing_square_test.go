@@ -641,6 +641,9 @@ func TestPricingEndpointIncludesSignedInAdminsOwnGroupInPublishedGroups(t *testi
 	if len(square.Models) != 1 || square.Models[0].APIName != "visible-admin" {
 		t.Fatalf("admin models = %+v", square.Models)
 	}
+	if !reflect.DeepEqual(square.Models[0].GroupNames, []string{"Default", "Staff"}) {
+		t.Fatalf("admin model group_names = %v, want [Default Staff]", square.Models[0].GroupNames)
+	}
 	counts := map[string]int{}
 	multipliers := map[string]float64{}
 	for _, g := range square.Groups {
@@ -823,5 +826,112 @@ func TestPricingEndpointRoutedModelsUseTargetProviderKind(t *testing.T) {
 		if strings.Contains(body, secret) {
 			t.Errorf("pricing body leaks target/provider detail %q: %s", secret, body)
 		}
+	}
+}
+func TestPricingEndpointModelGroupNamesFollowPublishedGroups(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	slowUser := in.register("slowuser", "another-password")
+	ctx := context.Background()
+	groups := group.NewStore(in.db)
+	slowGroup, err := groups.Create(ctx, nil, group.CreateInput{
+		Name: "Slow", BillingMultiplier: 0.5, AllowAllModels: false, SortOrder: 2,
+		APIAccess: true, AllowStats: true, AllowDeleteConversations: true, AllowTerminal: true, ShowExpiry: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewers, err := groups.Create(ctx, nil, group.CreateInput{
+		Name: "Viewers", BillingMultiplier: 0.8, AllowAllModels: false, SortOrder: 1,
+		APIAccess: true, AllowStats: true, AllowDeleteConversations: true, AllowTerminal: true, ShowExpiry: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := groups.Create(ctx, nil, group.CreateInput{
+		Name: "Other", BillingMultiplier: 0.7, AllowAllModels: false, SortOrder: 3,
+		APIAccess: true, AllowStats: true, AllowDeleteConversations: true, AllowTerminal: true, ShowExpiry: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := in.do(http.MethodPatch, "/api/admin/users/"+slowUser.userID, map[string]any{"group_id": slowGroup.ID}, admin); res.Code != http.StatusOK {
+		t.Fatalf("move user to slow group: %d %s", res.Code, res.Body.String())
+	}
+
+	providerID := pricingProvider(t, in, admin, "Upstream", "https://api.example.com/v1", "sk-key-0123")
+	grants := func(entries ...[2]string) []map[string]string {
+		out := make([]map[string]string, 0, len(entries))
+		for _, entry := range entries {
+			out = append(out, map[string]string{"group_id": entry[0], "access": entry[1]})
+		}
+		return out
+	}
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "public-a", "api_name": "public-a",
+		"display_name": "Public A", "enabled": true,
+		"group_grants": grants([2]string{viewers.ID, "view"}, [2]string{slowGroup.ID, "use"}),
+	})
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "tiered-t", "api_name": "tiered-t",
+		"display_name": "Tiered T", "enabled": true,
+		"group_grants": grants([2]string{slowGroup.ID, "view"}),
+	})
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "img-openai", "api_name": "img-openai",
+		"display_name": "Image OpenAI", "enabled": true, "supports_image_gen": true,
+		"group_grants": []map[string]string{},
+	})
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "hidden-model", "api_name": "hidden-model",
+		"display_name": "Hidden Model", "enabled": true, "hidden": true,
+		"group_grants": grants([2]string{other.ID, "use"}),
+	})
+
+	anonRes := in.do(http.MethodGet, "/api/pricing", nil, nil)
+	if anonRes.Code != http.StatusOK {
+		t.Fatalf("anonymous pricing: %d %s", anonRes.Code, anonRes.Body.String())
+	}
+	anon := decode[model.SquareResponse](t, anonRes)
+	if len(anon.Models) != 3 {
+		t.Fatalf("anonymous models = %+v, want public-a, tiered-t, img-openai", anon.Models)
+	}
+	wantNames := map[string][]string{
+		"public-a":   {"Default", "Viewers", "Slow"},
+		"tiered-t":   {"Default", "Slow"},
+		"img-openai": {"Default"},
+	}
+	for apiName, want := range wantNames {
+		entry := squareModelNamed(t, anon, apiName)
+		if !reflect.DeepEqual(entry.GroupNames, want) {
+			t.Errorf("%s group_names = %v, want %v", apiName, entry.GroupNames, want)
+		}
+	}
+	var anonGroups []string
+	for _, g := range anon.Groups {
+		anonGroups = append(anonGroups, g.Name)
+	}
+	if !reflect.DeepEqual(anonGroups, []string{"Default", "Viewers", "Slow"}) {
+		t.Fatalf("anonymous groups = %v, want [Default Viewers Slow] (Other reaches only a hidden model)", anonGroups)
+	}
+
+	slowRes := in.do(http.MethodGet, "/api/pricing", nil, slowUser)
+	if slowRes.Code != http.StatusOK {
+		t.Fatalf("slow member pricing: %d %s", slowRes.Code, slowRes.Body.String())
+	}
+	slowSquare := decode[model.SquareResponse](t, slowRes)
+	if len(slowSquare.Models) != 2 {
+		t.Fatalf("slow models = %+v, want public-a and view-only tiered-t", slowSquare.Models)
+	}
+	publicA := squareModelNamed(t, slowSquare, "public-a")
+	if !publicA.Usable || !reflect.DeepEqual(publicA.GroupNames, []string{"Default", "Viewers", "Slow"}) {
+		t.Fatalf("slow public-a = %+v, want usable with groups [Default Viewers Slow]", publicA)
+	}
+	viewRow := squareModelByDisplay(t, slowSquare, "Tiered T")
+	if viewRow.Usable || viewRow.APIName != "" {
+		t.Fatalf("slow tiered-t = %+v, want view-only without copyable ref", viewRow)
+	}
+	if !reflect.DeepEqual(viewRow.GroupNames, []string{"Default", "Slow"}) {
+		t.Fatalf("view-only group_names = %v, want [Default Slow]", viewRow.GroupNames)
 	}
 }

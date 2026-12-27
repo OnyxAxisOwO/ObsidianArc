@@ -49,8 +49,12 @@ type SquareModel struct {
 	Usable      bool   `json:"usable"`
 	Capabilities
 	ReasoningTiers []PublicTier `json:"reasoning_tiers,omitempty"`
-	Endpoints      []string     `json:"endpoints"`
-	Pricing        PricingQuote `json:"pricing"`
+	// Names of published groups that can reach this model (allow_all_models
+	// groups plus groups with an explicit use/view grant), in group listing
+	// order. The square filters cards by the selected group chip with these.
+	GroupNames []string     `json:"group_names,omitempty"`
+	Endpoints  []string     `json:"endpoints"`
+	Pricing    PricingQuote `json:"pricing"`
 }
 
 // PricingQuote carries rates effective at a group multiplier of 1: the model's
@@ -178,33 +182,28 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return httpx.Internal(err)
 	}
-	models := make([]SquareModel, 0, len(records))
-	for _, record := range records {
-		models = append(models, toSquareModel(record, claims[PublicName(record.APIName, record.ModelID)], effectiveProviderKind(record, targetKinds)))
-	}
-
 	// Only groups that can reach at least one visible model are published:
 	// the square lists their names and multipliers for the price-preview
 	// switch, and an unrelated internal group is not part of that catalogue.
+	modelIDs := make([]string, 0, len(records))
 	visibleModels := make(map[string]bool, len(records))
 	for _, record := range records {
+		modelIDs = append(modelIDs, record.ID)
 		visibleModels[record.ID] = true
+	}
+	modelGrants, err := h.models.ModelGroupIDs(ctx, modelIDs)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	grantedGroupIDs := map[string]bool{}
+	for _, groupIDs := range modelGrants {
+		for _, groupID := range groupIDs {
+			grantedGroupIDs[groupID] = true
+		}
 	}
 	squareGroups := make([]SquareGroup, 0, len(allGroups))
 	for _, record := range allGroups {
-		visible := record.AllowAllModels && len(visibleModels) > 0
-		if !visible {
-			grants, err := h.models.GroupModelGrants(ctx, record.ID)
-			if err != nil {
-				return httpx.Internal(err)
-			}
-			for _, grant := range grants {
-				if visibleModels[grant.ModelID] {
-					visible = true
-					break
-				}
-			}
-		}
+		visible := (record.AllowAllModels && len(visibleModels) > 0) || grantedGroupIDs[record.ID]
 		if !visible {
 			continue
 		}
@@ -229,6 +228,24 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 			squareGroups = append(squareGroups, *current)
 		}
 	}
+	published := make(map[string]bool, len(squareGroups))
+	for _, record := range squareGroups {
+		published[record.Name] = true
+	}
+	adminGroupName := ""
+	if isAdmin && current != nil {
+		adminGroupName = current.Name
+	}
+	groupNames := squareGroupNames(records, allGroups, modelGrants, published, adminGroupName)
+	models := make([]SquareModel, 0, len(records))
+	for _, record := range records {
+		models = append(models, toSquareModel(
+			record,
+			claims[PublicName(record.APIName, record.ModelID)],
+			effectiveProviderKind(record, targetKinds),
+			groupNames[record.ID],
+		))
+	}
 	return httpx.WriteJSON(w, http.StatusOK, SquareResponse{
 		Models:       models,
 		Groups:       squareGroups,
@@ -237,7 +254,7 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 	})
 }
 
-func toSquareModel(record Model, claims int, providerKind adapter.Kind) SquareModel {
+func toSquareModel(record Model, claims int, providerKind adapter.Kind, groupNames []string) SquareModel {
 	out := SquareModel{
 		DisplayName:  record.DisplayName,
 		Description:  record.Description,
@@ -246,12 +263,56 @@ func toSquareModel(record Model, claims int, providerKind adapter.Kind) SquareMo
 		Capabilities: record.Capabilities,
 		Endpoints:    squareEndpoints(record, providerKind),
 		Pricing:      quotePricing(record),
+		GroupNames:   groupNames,
 	}
 	if record.Usable {
 		out.APIName = APIRef(record.ID, record.ModelID, record.APIName, claims)
 	}
 	for _, tier := range record.ReasoningTiers {
 		out.ReasoningTiers = append(out.ReasoningTiers, PublicTier{ID: tier.ID, Name: tier.Name})
+	}
+	return out
+}
+
+// squareGroupNames assigns each listed model the names of published groups
+// that can reach it: every allow_all_models group plus any group with a
+// group_models row (use or view) for that model. Names follow the group
+// listing order, and groups outside the published set are omitted so no
+// unrelated internal group is disclosed. A signed-in administrator can reach
+// every listed row, so the administrator's own group is appended when the
+// grants alone did not include it.
+func squareGroupNames(records []Model, allGroups []group.Group, grants map[string][]string, published map[string]bool, adminGroup string) map[string][]string {
+	granted := make(map[string]map[string]bool, len(grants))
+	for modelID, groupIDs := range grants {
+		set := make(map[string]bool, len(groupIDs))
+		for _, groupID := range groupIDs {
+			set[groupID] = true
+		}
+		granted[modelID] = set
+	}
+	out := make(map[string][]string, len(records))
+	for _, record := range records {
+		names := make([]string, 0, len(allGroups))
+		seen := make(map[string]bool, len(allGroups)+1)
+		for _, candidate := range allGroups {
+			if !published[candidate.Name] {
+				continue
+			}
+			if !candidate.AllowAllModels && !granted[record.ID][candidate.ID] {
+				continue
+			}
+			if seen[candidate.Name] {
+				continue
+			}
+			seen[candidate.Name] = true
+			names = append(names, candidate.Name)
+		}
+		if adminGroup != "" && !seen[adminGroup] {
+			names = append(names, adminGroup)
+		}
+		if len(names) > 0 {
+			out[record.ID] = names
+		}
 	}
 	return out
 }
