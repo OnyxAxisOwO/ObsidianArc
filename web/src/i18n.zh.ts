@@ -1244,4 +1244,10 @@ export const zh: Record<CoreKey, string> = {
   pricingEmpty: '没有符合筛选条件的模型。',
   pricingYourGroup: '当前分组',
   pricingLoadFailed: '无法加载模型广场。',
+  pricingPerImage: '每张返回图片',
+  pricingCache1h: '1h',
+  pricingClearFilters: '清除筛选',
+  pricingGroupsLabel: '计费分组',
+  pricingCapabilitiesLabel: '模型能力',
+  pricingCreditsNote: '价格单位为积分。',
 };

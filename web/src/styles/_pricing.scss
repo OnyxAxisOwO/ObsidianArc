@@ -234,12 +234,41 @@
   color: var(--ai-text-secondary);
 }
 
+.oa-pricing .oa-pricing-rates-block {
+  display: grid;
+  gap: 8px;
+}
+
+.oa-pricing .oa-pricing-rates-block + .oa-pricing-rates-block {
+  padding-top: 10px;
+  border-top: 1px dashed var(--ai-border);
+}
+
+.oa-pricing .oa-pricing-tier-head {
+  display: flex;
+  align-items: center;
+}
+
+.oa-pricing .oa-pricing-tier-bound {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--ai-surface-container);
+  color: var(--ai-text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 .oa-pricing .oa-pricing-rates {
   display: grid;
   gap: 6px;
   margin: 0;
   padding-top: 4px;
   border-top: 1px solid var(--ai-border);
+}
+
+.oa-pricing .oa-pricing-rates.oa-pricing-request {
+  padding-top: 0;
+  border-top: none;
 }
 
 .oa-pricing .oa-pricing-rate {
@@ -276,6 +305,10 @@
   color: var(--ai-text-secondary);
   font-size: 13px;
   text-align: center;
+}
+
+.oa-pricing .oa-pricing-state p {
+  margin: 0;
 }
 
 @media (max-width: 640px) {

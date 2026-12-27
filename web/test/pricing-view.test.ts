@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, h, nextTick, type App } from 'vue';
-import { createMemoryHistory, createRouter, RouterView, type Router } from 'vue-router';
+import { createMemoryHistory, createRouter, RouterView, type RouteLocationNormalized, type Router } from 'vue-router';
 import { changeLanguage, t } from '../src/composables/useI18n';
 import PricingView from '../src/views/PricingView.vue';
 import { adopt, forget, site, siteInfo } from '../src/stores/session';
@@ -17,7 +17,7 @@ const SQUARE: PricingResponse = {
       supports_image_gen: false, supports_chat_image_gen: false, context_window: 128000, max_output_tokens: 4096,
       endpoints: ['/v1/chat/completions', '/v1/messages', '/v1/responses'],
       pricing: {
-        mode: 'per_million', tiered: true, tier_mode: 'flat',
+        mode: 'per_million',
         per_million: { input_per_m: 4, output_per_m: 20, thinking_per_m: 20, cache_read_per_m: 4, cache_write_per_m: 4, cache_write_1h_per_m: 4, request_price: 0 },
       },
     },
@@ -33,6 +33,31 @@ const SQUARE: PricingResponse = {
   default_group: 'Default',
 };
 
+const TIERED: PricingResponse = {
+  models: [{
+    api_name: 'tiered-model', display_name: 'Tiered Model', description: 'Bracketed', avatar: '', usable: true,
+    supports_reasoning: false, supports_images: false, supports_vision: false, supports_tools: false,
+    supports_image_gen: false, supports_chat_image_gen: false, context_window: 1000000, max_output_tokens: 4096,
+    endpoints: ['/v1/chat/completions'],
+    pricing: {
+      mode: 'per_million', tiered: true, tier_mode: 'flat',
+      per_million: { input_per_m: 10, output_per_m: 20, thinking_per_m: 20, cache_read_per_m: 10, cache_write_per_m: 10, cache_write_1h_per_m: 10, request_price: 0 },
+      tiers: [
+        {
+          up_to_tokens: 200000, input_price_per_m: 10, output_price_per_m: 20, thinking_price_per_m: 20,
+          cache_read_price_per_m: 10, cache_write_per_m: 10, cache_write_1h_per_m: 10, request_price: 0, multiplier: 1,
+        },
+        {
+          up_to_tokens: 0, input_price_per_m: 2, output_price_per_m: 4, thinking_price_per_m: 4,
+          cache_read_price_per_m: 2, cache_write_per_m: 2, cache_write_1h_per_m: 2, request_price: 0.5, multiplier: 2,
+        },
+      ],
+    },
+  }],
+  groups: [{ name: 'Default', billing_multiplier: 1 }, { name: 'Slow', billing_multiplier: 0.5 }],
+  default_group: 'Default',
+};
+
 let app: App | undefined;
 let host: HTMLElement;
 let router: Router;
@@ -42,7 +67,8 @@ beforeEach(async () => {
   host = document.createElement('div');
   document.body.append(host);
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-  writeText.mockClear();
+  writeText.mockReset();
+  writeText.mockImplementation(async () => undefined);
   site.value = { ...siteInfo.value, pricing_enabled: true, pricing_public: true };
 });
 
@@ -52,6 +78,7 @@ afterEach(() => {
   site.value = null;
   forget();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 function stubPricing(status = 200, body: unknown = SQUARE): void {
@@ -61,36 +88,70 @@ function stubPricing(status = 200, body: unknown = SQUARE): void {
   })));
 }
 
-async function mount(): Promise<void> {
+async function mount(
+  path = '/pricing',
+  routes?: Parameters<typeof createRouter>[0]['routes'],
+  before?: (to: RouteLocationNormalized) => boolean | void,
+): Promise<void> {
   router = createRouter({
     history: createMemoryHistory(),
-    routes: [
+    routes: routes ?? [
       { path: '/pricing', component: PricingView },
       { path: '/login', component: { render: () => null } },
       { path: '/', component: { render: () => null } },
     ],
   });
-  await router.push('/pricing');
+  if (before) router.beforeEach(before);
+  await router.push(path);
   await router.isReady();
   app = createApp({ render: () => h(RouterView) });
   app.use(router);
   app.mount(host);
+  if (path === '/pricing') {
+    await vi.waitFor(() => expect(host.querySelector('.oa-pricing-card, .oa-pricing-state')).not.toBeNull());
+  }
+}
+
+async function mountPricing(body: unknown = SQUARE): Promise<void> {
+  stubPricing(200, body);
+  await mount();
   await vi.waitFor(() => expect(host.querySelector('.oa-pricing-card')).not.toBeNull());
 }
 
+function cards(): HTMLElement[] {
+  return [...host.querySelectorAll<HTMLElement>('.oa-pricing-card')];
+}
+
 function cardNamed(name: string): HTMLElement {
-  const found = [...host.querySelectorAll<HTMLElement>('.oa-pricing-card')]
-    .find((card) => card.querySelector('.oa-pricing-card-name')?.textContent?.trim() === name);
+  const found = cards().find((card) => card.querySelector('.oa-pricing-card-name')?.textContent?.trim() === name);
   if (!found) throw new Error(`card not found: ${name}`);
   return found;
 }
 
-function ratesOf(card: HTMLElement): Record<string, string> {
+function mapRateRows(container: Element | null): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const row of card.querySelectorAll('.oa-pricing-rate')) {
+  if (!container) return out;
+  for (const row of container.querySelectorAll('.oa-pricing-rate')) {
     out[row.querySelector('dt')?.textContent?.trim() ?? ''] = row.querySelector('dd')?.textContent?.trim() ?? '';
   }
   return out;
+}
+
+function ratesOf(card: HTMLElement): Record<string, string> {
+  return mapRateRows(card);
+}
+
+function rateGroups(card: HTMLElement): Array<{ bound: string; rates: Record<string, string>; request: string | null }> {
+  return [...card.querySelectorAll<HTMLElement>('.oa-pricing-rates-block')].map((block) => {
+    const bound = block.querySelector('.oa-pricing-tier-bound')?.textContent?.trim() ?? '';
+    const tokenList = [...block.querySelectorAll('dl.oa-pricing-rates')]
+      .find((dl) => !dl.classList.contains('oa-pricing-request')) ?? null;
+    const requestRow = block.querySelector('.oa-pricing-request .oa-pricing-rate');
+    const request = requestRow
+      ? `${requestRow.querySelector('dt')?.textContent?.trim()}=${requestRow.querySelector('dd')?.textContent?.trim()}`
+      : null;
+    return { bound, rates: mapRateRows(tokenList), request };
+  });
 }
 
 function chipNamed(text: string): HTMLButtonElement {
@@ -102,13 +163,11 @@ function chipNamed(text: string): HTMLButtonElement {
 
 describe('the model square page', () => {
   it('draws both pricing modes and scales prices when another group chip is selected', async () => {
-    stubPricing();
-    await mount();
+    await mountPricing();
 
     expect(ratesOf(cardNamed('Alpha Model'))).toEqual({
       Input: '4', Output: '20', 'Cache read / write': '4 / 4',
     });
-    expect(cardNamed('Alpha Model').textContent).toContain(t('pricingTiered'));
     expect(cardNamed('Alpha Model').textContent).toContain('OpenAI');
     expect(cardNamed('Alpha Model').textContent).toContain('Anthropic');
     expect(cardNamed('Alpha Model').textContent).toContain('128k');
@@ -128,13 +187,127 @@ describe('the model square page', () => {
     });
   });
 
-  it('filters by search and capability chips together', async () => {
-    stubPricing();
-    await mount();
+  it('renders every resolved pricing tier and scales each bracket by the group multiplier', async () => {
+    await mountPricing(TIERED);
+
+    const card = cardNamed('Tiered Model');
+    expect(card.textContent).toContain(t('pricingTiered'));
+    expect(card.textContent).toContain(t('pricingTierFlat'));
+
+    expect(rateGroups(card)).toEqual([
+      {
+        bound: '≤200k',
+        rates: { Input: '10', Output: '20', 'Cache read / write': '10 / 10' },
+        request: null,
+      },
+      {
+        bound: '>200k',
+        rates: { Input: '2', Output: '4', 'Cache read / write': '2 / 2' },
+        request: `${t('pricingRequest')}=0.5`,
+      },
+    ]);
+
+    chipNamed('Slow').click();
+    await nextTick();
+    expect(rateGroups(card)).toEqual([
+      {
+        bound: '≤200k',
+        rates: { Input: '5', Output: '10', 'Cache read / write': '5 / 5' },
+        request: null,
+      },
+      {
+        bound: '>200k',
+        rates: { Input: '1', Output: '2', 'Cache read / write': '1 / 1' },
+        request: `${t('pricingRequest')}=0.25`,
+      },
+    ]);
+  });
+
+  it('shows a distinct 1h cache rate and scopes the per-1M unit label to token rows', async () => {
+    await mountPricing({
+      ...SQUARE,
+      models: [{
+        ...SQUARE.models[0]!,
+        pricing: {
+          mode: 'per_million',
+          per_million: {
+            input_per_m: 4, output_per_m: 20, thinking_per_m: 20,
+            cache_read_per_m: 2, cache_write_per_m: 4, cache_write_1h_per_m: 6, request_price: 0.5,
+          },
+        },
+      }],
+    });
+    const card = cardNamed('Alpha Model');
+    const block = card.querySelector<HTMLElement>('.oa-pricing-rates-block')!;
+    expect(ratesOf(card)).toEqual({
+      Input: '4', Output: '20', 'Cache read / write': `2 / 4 / 6 (${t('pricingCache1h')})`,
+      'Per request': '0.5',
+    });
+    const order = [...block.children].map((node) => node.tagName + '.' + node.className);
+    const tokenIndex = order.findIndex((value) => value.startsWith('DL.oa-pricing-rates'));
+    const unitIndex = order.findIndex((value) => value.startsWith('P.oa-pricing-unit'));
+    const requestIndex = order.findIndex((value) => value.includes('oa-pricing-request'));
+    expect(tokenIndex).toBeGreaterThanOrEqual(0);
+    expect(unitIndex).toBeGreaterThan(tokenIndex);
+    expect(requestIndex).toBeGreaterThan(unitIndex);
+    expect(block.querySelector('.oa-pricing-request .oa-pricing-unit')).toBeNull();
+  });
+
+  it('labels the request fee per returned image for image models', async () => {
+    await mountPricing({
+      ...SQUARE,
+      models: [{
+        ...SQUARE.models[0]!,
+        api_name: 'painter-model', display_name: 'Painter Model',
+        supports_image_gen: true,
+        endpoints: ['/v1/chat/completions', '/v1/messages', '/v1/responses', '/v1/images/generations'],
+        pricing: {
+          mode: 'per_million',
+          per_million: {
+            input_per_m: 1, output_per_m: 2, thinking_per_m: 2,
+            cache_read_per_m: 1, cache_write_per_m: 1, cache_write_1h_per_m: 1, request_price: 1.5,
+          },
+        },
+      }],
+    });
+    const card = cardNamed('Painter Model');
+    expect(card.textContent).toContain(t('pricingImages'));
+    expect(ratesOf(card)[t('pricingPerImage')]).toBe('1.5');
+    expect(ratesOf(card)[t('pricingRequest')]).toBeUndefined();
+  });
+
+  it('gives view-only rows no copyable id or button and keeps duplicate display names distinct', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await mountPricing({
+      ...SQUARE,
+      models: [
+        SQUARE.models[0]!,
+        {
+          ...SQUARE.models[1]!,
+          api_name: '',
+          display_name: 'Alpha Model',
+          description: 'A view-only twin',
+          usable: false,
+        },
+      ],
+    });
+    expect(cards()).toHaveLength(2);
+    const viewOnly = cards().find((card) => card.querySelector('.oa-pricing-badge.muted'))!;
+    expect(viewOnly).toBeTruthy();
+    expect(viewOnly.textContent).toContain('A view-only twin');
+    expect(viewOnly.querySelector('.oa-pricing-id')).toBeNull();
+    expect(viewOnly.querySelector('.oa-pricing-copy')).toBeNull();
+    expect(cardNamed('Alpha Model').querySelector('.oa-pricing-copy')).not.toBeNull();
+    expect(host.querySelectorAll('.oa-pricing-copy')).toHaveLength(1);
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('Duplicate keys');
+  });
+
+  it('filters by search and capability chips together and offers to clear filters', async () => {
+    await mountPricing();
 
     chipNamed(t('pricingReasoning')).click();
     await nextTick();
-    expect(host.querySelectorAll('.oa-pricing-card')).toHaveLength(1);
+    expect(cards()).toHaveLength(1);
     expect(host.querySelector('.oa-pricing-card-name')?.textContent).toBe('Alpha Model');
 
     chipNamed(t('pricingReasoning')).click();
@@ -142,18 +315,32 @@ describe('the model square page', () => {
     search.value = 'old weights';
     search.dispatchEvent(new Event('input', { bubbles: true }));
     await nextTick();
-    expect(host.querySelectorAll('.oa-pricing-card')).toHaveLength(1);
+    expect(cards()).toHaveLength(1);
     expect(host.querySelector('.oa-pricing-card-name')?.textContent).toBe('Legacy Model');
 
     search.value = 'nothing matches';
     search.dispatchEvent(new Event('input', { bubbles: true }));
     await nextTick();
     expect(host.textContent).toContain(t('pricingEmpty'));
+    const clear = host.querySelector<HTMLButtonElement>('.oa-pricing-state .oa-pricing-btn')!;
+    expect(clear.textContent?.trim()).toBe(t('pricingClearFilters'));
+    clear.click();
+    await nextTick();
+    expect(cards()).toHaveLength(2);
+    expect(search.value).toBe('');
+  });
+
+  it('labels the chip rows for assistive technology and notes the credit unit', async () => {
+    await mountPricing();
+
+    const labels = [...host.querySelectorAll('[role="group"]')].map((node) => node.getAttribute('aria-label'));
+    expect(labels).toContain(t('pricingGroupsLabel'));
+    expect(labels).toContain(t('pricingCapabilitiesLabel'));
+    expect(host.textContent).toContain(t('pricingCreditsNote'));
   });
 
   it('copies the advertised model id and reports it inline', async () => {
-    stubPricing();
-    await mount();
+    await mountPricing();
 
     const copy = cardNamed('Alpha Model').querySelector<HTMLButtonElement>('.oa-pricing-copy')!;
     expect(copy.textContent).toContain(t('copy'));
@@ -162,10 +349,18 @@ describe('the model square page', () => {
     await vi.waitFor(() => expect(copy.textContent).toContain(t('copied')));
   });
 
+  it('reports a failed clipboard write instead of staying silent', async () => {
+    writeText.mockRejectedValueOnce(new Error('denied'));
+    await mountPricing();
+
+    const copy = cardNamed('Alpha Model').querySelector<HTMLButtonElement>('.oa-pricing-copy')!;
+    copy.click();
+    await vi.waitFor(() => expect(cardNamed('Alpha Model').textContent).toContain(t('copyFailed')));
+  });
+
   it('shows the signed-in group first and keeps its multiplier selected', async () => {
-    stubPricing(200, { ...SQUARE, current_group: { name: 'Slow', billing_multiplier: 0.5 } });
     adopt(makeAccount({ username: 'ada', nickname: 'Ada' }));
-    await mount();
+    await mountPricing({ ...SQUARE, current_group: { name: 'Slow', billing_multiplier: 0.5 } });
 
     expect(chipNamed('Slow').getAttribute('aria-pressed')).toBe('true');
     expect(host.textContent).toContain(`${t('pricingYourGroup')}: Slow (0.5x)`);
@@ -175,39 +370,44 @@ describe('the model square page', () => {
 
   it('sends a refused anonymous visitor to sign in with the page as next', async () => {
     stubPricing(403, { error: { code: 'pricing_login_required', message: 'Sign in to view pricing.' } });
-    router = createRouter({
-      history: createMemoryHistory(),
-      routes: [
-        { path: '/pricing', component: PricingView },
-        { path: '/login', component: { render: () => null } },
-      ],
-    });
-    await router.push('/pricing');
-    await router.isReady();
-    app = createApp({ render: () => h(RouterView) });
-    app.use(router);
-    app.mount(host);
-
+    await mount();
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/login'));
     expect(router.currentRoute.value.query['next']).toBe('/pricing');
   });
 
+  it('drops a stale local session before sending a refused signed-in visitor to sign in', async () => {
+    adopt(makeAccount({ username: 'ada', nickname: 'Ada' }));
+    stubPricing(403, { error: { code: 'pricing_login_required', message: 'Sign in to view pricing.' } });
+    await mount();
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/login'));
+    expect(router.currentRoute.value.query['next']).toBe('/pricing');
+    expect(host.querySelector('.oa-pricing')).toBeNull();
+  });
+
+  it('surfaces an error instead of an empty catalogue when leaving is aborted', async () => {
+    stubPricing(404, { error: { code: 'pricing_disabled', message: 'The model square is not available.' } });
+    let blocked = false;
+    await mount('/pricing', [
+      { path: '/pricing', component: PricingView },
+      { path: '/login', component: { render: () => null } },
+      { path: '/', component: { render: () => null } },
+    ], (to) => {
+      if (to.path === '/' && !blocked) {
+        blocked = true;
+        return false;
+      }
+    });
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')).not.toBeNull());
+    expect(host.textContent).toContain(t('pricingLoadFailed'));
+  });
+
   it('sends a visitor away when the square has been disabled', async () => {
     stubPricing(404, { error: { code: 'pricing_disabled', message: 'The model square is not available.' } });
-    router = createRouter({
-      history: createMemoryHistory(),
-      routes: [
-        { path: '/pricing', component: PricingView },
-        { path: '/login', component: { render: () => null } },
-        { path: '/', component: { render: () => null } },
-      ],
-    });
-    await router.push('/pricing');
-    await router.isReady();
-    app = createApp({ render: () => h(RouterView) });
-    app.use(router);
-    app.mount(host);
-
+    await mount('/pricing', [
+      { path: '/pricing', component: PricingView },
+      { path: '/login', component: { render: () => null } },
+      { path: '/', component: { render: () => null } },
+    ]);
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/'));
   });
 });

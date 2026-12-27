@@ -1262,6 +1262,12 @@ const en = {
   pricingEmpty: 'No models match these filters.',
   pricingYourGroup: 'Your group',
   pricingLoadFailed: 'Could not load the model square.',
+  pricingPerImage: 'Per returned image',
+  pricingCache1h: '1h',
+  pricingClearFilters: 'Clear filters',
+  pricingGroupsLabel: 'Billing groups',
+  pricingCapabilitiesLabel: 'Capabilities',
+  pricingCreditsNote: 'Prices are in credits.',
 } as const;
 
 // The keys only the backoffice names are typed here like every other, but

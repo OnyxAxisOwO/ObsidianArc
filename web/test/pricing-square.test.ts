@@ -8,6 +8,7 @@ import {
   initialGroupName,
   normalizeMultiplier,
   resolveRates,
+  tierBoundLabel,
   type PricingModel,
   type PricingQuote,
 } from '../src/lib/pricing';
@@ -42,7 +43,7 @@ describe('resolveRates', () => {
     expect(rates).toEqual({
       mode: 'per_million', input: 2, output: 10, thinking: 10,
       cacheRead: 1, cacheWrite: 1.5, cacheWrite1h: 3, request: 0.25,
-      tiered: false, tierMode: '',
+      tiered: false, tierMode: '', tiers: [],
     });
   });
 
@@ -102,6 +103,47 @@ describe('resolveRates', () => {
     });
     expect(rates.tiered).toBe(true);
     expect(rates.tierMode).toBe('progressive');
+  });
+
+  it('resolves every pricing tier and scales brackets with the group multiplier', () => {
+    const rates = resolveRates({
+      mode: 'per_million',
+      tiered: true,
+      tier_mode: 'flat',
+      per_million: { input_per_m: 10, output_per_m: 20, thinking_per_m: 20, cache_read_per_m: 10, cache_write_per_m: 10, cache_write_1h_per_m: 10, request_price: 0 },
+      tiers: [
+        {
+          up_to_tokens: 200000, input_price_per_m: 10, output_price_per_m: 20, thinking_price_per_m: 20,
+          cache_read_price_per_m: 10, cache_write_per_m: 10, cache_write_1h_per_m: 10, request_price: 0, multiplier: 1,
+        },
+        {
+          up_to_tokens: 0, input_price_per_m: 2, output_price_per_m: 4, thinking_price_per_m: 4,
+          cache_read_price_per_m: 2, cache_write_per_m: 2, cache_write_1h_per_m: 2, request_price: 0.5, multiplier: 2,
+        },
+      ],
+    });
+    expect(rates.tiers).toHaveLength(2);
+    expect(rates.tiers[0]).toEqual({
+      upToTokens: 200000, input: 10, output: 20, thinking: 20,
+      cacheRead: 10, cacheWrite: 10, cacheWrite1h: 10, request: 0,
+    });
+    expect(rates.tiers[1]).toEqual({
+      upToTokens: 0, input: 2, output: 4, thinking: 4,
+      cacheRead: 2, cacheWrite: 2, cacheWrite1h: 2, request: 0.5,
+    });
+
+    const slowed = applyGroupMultiplier(rates, 0.25);
+    expect(slowed.tiers[0]?.input).toBe(2.5);
+    expect(slowed.tiers[1]?.output).toBe(1);
+    expect(slowed.tiers[1]?.cacheWrite1h).toBe(0.5);
+    expect(slowed.tiers[1]?.request).toBe(0.125);
+    expect(slowed.tiers[1]?.upToTokens).toBe(0);
+  });
+
+  it('labels tier bounds the way the model details sheet does', () => {
+    expect(tierBoundLabel({ upToTokens: 200000 }, 0)).toBe('≤200k');
+    expect(tierBoundLabel({ upToTokens: 0 }, 200000)).toBe('>200k');
+    expect(tierBoundLabel({ upToTokens: 0 }, 0)).toBe('∞');
   });
 });
 

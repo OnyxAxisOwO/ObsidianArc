@@ -4,7 +4,7 @@
 // page away; the router consults the same /api/site switches before this ever
 // mounts, so a disabled square does not flash an error.
 import { computed, onMounted, ref } from 'vue';
-import { RouterLink, useRouter } from 'vue-router';
+import { RouterLink, useRouter, type RouteLocationRaw } from 'vue-router';
 import { ApiError } from '@/api/client';
 import { fetchPricing } from '@/api/pricing';
 import ModelTile from '@/chat/ModelTile.vue';
@@ -22,12 +22,15 @@ import {
   groupMultiplier,
   initialGroupName,
   resolveRates,
+  tierBoundLabel,
   type CapabilityFilter,
+  type PricingMode,
   type PricingModel,
   type PricingResponse,
   type ResolvedRates,
+  type ResolvedTier,
 } from '@/lib/pricing';
-import { currentUser, siteInfo } from '@/stores/session';
+import { currentUser, forget, siteInfo } from '@/stores/session';
 import '@/styles/_pricing.scss';
 
 const router = useRouter();
@@ -38,6 +41,7 @@ const query = ref('');
 const selectedCaps = ref<CapabilityFilter[]>([]);
 const selectedGroup = ref('');
 const copied = ref('');
+const copyError = ref('');
 const clearCopy = useLatestTimeout();
 
 const CAPS: ReadonlyArray<{ id: CapabilityFilter; labelKey: StringKey }> = [
@@ -59,9 +63,16 @@ interface RateRow {
   value: string;
 }
 
+interface RateGroup {
+  bound: string;
+  tokenRows: RateRow[];
+  request: RateRow | null;
+}
+
 interface Card {
+  key: string;
   model: PricingModel;
-  rows: RateRow[];
+  groups: RateGroup[];
   badges: StringKey[];
   tiered: boolean;
   tierModeKey: StringKey;
@@ -72,28 +83,82 @@ const groups = computed(() => square.value?.groups ?? []);
 const currentGroup = computed(() => square.value?.current_group ?? null);
 const multiplier = computed(() => groupMultiplier(groups.value, selectedGroup.value));
 const visible = computed(() => filterModels(square.value?.models ?? [], query.value, selectedCaps.value));
+const hasFilters = computed(() => query.value.trim() !== '' || selectedCaps.value.length > 0);
 
-const cards = computed<Card[]>(() => visible.value.map((model) => {
-  const rates = applyGroupMultiplier(resolveRates(model.pricing), multiplier.value);
-  const rows: RateRow[] = [
+interface GroupRates {
+  input: number;
+  output: number;
+  thinking: number;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  cacheWrite1h: number | null;
+  request: number;
+}
+
+function tierRates(tier: ResolvedTier): GroupRates {
+  return {
+    input: tier.input,
+    output: tier.output,
+    thinking: tier.thinking,
+    cacheRead: tier.cacheRead,
+    cacheWrite: tier.cacheWrite,
+    cacheWrite1h: tier.cacheWrite1h,
+    request: tier.request,
+  };
+}
+
+function buildGroup(
+  bound: string,
+  rates: GroupRates,
+  mode: PricingMode,
+  requestLabel: StringKey,
+): RateGroup {
+  const tokenRows: RateRow[] = [
     { labelKey: 'pricingInput', value: formatPrice(rates.input) },
     { labelKey: 'pricingOutput', value: formatPrice(rates.output) },
   ];
-  if (rates.mode === 'per_million') {
-    if (rates.thinking !== rates.output) rows.push({ labelKey: 'pricingThinking', value: formatPrice(rates.thinking) });
+  if (mode === 'per_million') {
+    if (rates.thinking !== rates.output) {
+      tokenRows.push({ labelKey: 'pricingThinking', value: formatPrice(rates.thinking) });
+    }
   } else if (rates.thinking > 0) {
-    rows.push({ labelKey: 'pricingThinking', value: formatPrice(rates.thinking) });
+    tokenRows.push({ labelKey: 'pricingThinking', value: formatPrice(rates.thinking) });
   }
   if (rates.cacheRead !== null && rates.cacheWrite !== null) {
-    rows.push({
-      labelKey: 'pricingCache',
-      value: `${formatPrice(rates.cacheRead)} / ${formatPrice(rates.cacheWrite)}`,
-    });
+    let cache = `${formatPrice(rates.cacheRead)} / ${formatPrice(rates.cacheWrite)}`;
+    if (rates.cacheWrite1h !== null && rates.cacheWrite1h !== rates.cacheWrite) {
+      cache += ` / ${formatPrice(rates.cacheWrite1h)} (${t('pricingCache1h')})`;
+    }
+    tokenRows.push({ labelKey: 'pricingCache', value: cache });
   }
-  if (rates.request > 0) rows.push({ labelKey: 'pricingRequest', value: formatPrice(rates.request) });
   return {
+    bound,
+    tokenRows,
+    request: rates.request > 0 ? { labelKey: requestLabel, value: formatPrice(rates.request) } : null,
+  };
+}
+
+function groupsFor(rates: ResolvedRates, requestLabel: StringKey): RateGroup[] {
+  if (rates.tiers.length === 0) {
+    return [buildGroup('', rates, rates.mode, requestLabel)];
+  }
+  let previousUpTo = 0;
+  return rates.tiers.map((tier) => {
+    const bound = tierBoundLabel(tier, previousUpTo);
+    if (tier.upToTokens > 0) previousUpTo = tier.upToTokens;
+    return buildGroup(bound, tierRates(tier), rates.mode, requestLabel);
+  });
+}
+
+const cards = computed<Card[]>(() => visible.value.map((model, index) => {
+  const rates = applyGroupMultiplier(resolveRates(model.pricing), multiplier.value);
+  const requestLabel: StringKey = model.supports_image_gen ? 'pricingPerImage' : 'pricingRequest';
+  return {
+    // Usable rows are keyed by their copyable id; view-only rows have none, so
+    // their display name and position keep them distinct without leaking an id.
+    key: model.usable && model.api_name ? `api:${model.api_name}` : `row:${model.display_name}#${index}`,
     model,
-    rows,
+    groups: groupsFor(rates, requestLabel),
     badges: BADGES.filter((badge) => model.endpoints.includes(badge.endpoint)).map((badge) => badge.labelKey),
     tiered: rates.tiered,
     tierModeKey: tierModeKey(rates),
@@ -109,6 +174,15 @@ function normalizeSelection(response: PricingResponse): void {
   selectedGroup.value = initialGroupName(response);
 }
 
+async function leave(target: RouteLocationRaw): Promise<void> {
+  try {
+    const failure = await router.replace(target);
+    if (failure) error.value = t('pricingLoadFailed');
+  } catch {
+    error.value = t('pricingLoadFailed');
+  }
+}
+
 async function load(): Promise<void> {
   loading.value = true;
   error.value = '';
@@ -119,11 +193,15 @@ async function load(): Promise<void> {
   } catch (failure) {
     if (failure instanceof ApiError) {
       if (failure.status === 404) {
-        void router.replace('/');
+        await leave('/');
         return;
       }
       if (failure.status === 403 && failure.code === 'pricing_login_required') {
-        void router.replace({ path: '/login', query: { next: '/pricing' } });
+        // A stale in-memory session would otherwise bounce the sign-in
+        // redirect straight back here, because the router still believes
+        // somebody is signed in. Drop the local session before navigating.
+        if (currentUser.value) forget();
+        await leave({ path: '/login', query: { next: '/pricing' } });
         return;
       }
     }
@@ -139,11 +217,22 @@ function toggleCapability(capability: CapabilityFilter): void {
   else selectedCaps.value.push(capability);
 }
 
+function clearFilters(): void {
+  query.value = '';
+  selectedCaps.value = [];
+}
+
 async function copyModel(apiName: string): Promise<void> {
+  copied.value = '';
+  copyError.value = '';
   const success = await copyToClipboard(apiName);
-  if (!success) return;
-  copied.value = apiName;
-  clearCopy(() => { copied.value = ''; }, 2000);
+  if (success) {
+    copied.value = apiName;
+    clearCopy(() => { if (copied.value === apiName) copied.value = ''; }, 2000);
+  } else {
+    copyError.value = apiName;
+    clearCopy(() => { if (copyError.value === apiName) copyError.value = ''; }, 2000);
+  }
 }
 
 onMounted(() => { void load(); });
@@ -173,14 +262,14 @@ onMounted(() => { void load(); });
           <div class="oa-pricing-search">
             <OaSearchField v-model="query" :label="t('pricingSearch')" />
           </div>
-          <div class="oa-pricing-chips">
+          <div class="oa-pricing-chips" role="group" :aria-label="t('pricingGroupsLabel')">
             <button
               v-for="group in groups" :key="group.name"
               type="button" class="oa-pricing-chip" :class="{ active: group.name === selectedGroup }"
               :aria-pressed="group.name === selectedGroup" @click="selectedGroup = group.name"
             >{{ group.name }} ({{ formatMultiplier(group.billing_multiplier) }})</button>
           </div>
-          <div class="oa-pricing-chips">
+          <div class="oa-pricing-chips" role="group" :aria-label="t('pricingCapabilitiesLabel')">
             <button
               v-for="cap in CAPS" :key="cap.id"
               type="button" class="oa-pricing-chip" :class="{ active: selectedCaps.includes(cap.id) }"
@@ -190,28 +279,34 @@ onMounted(() => { void load(); });
           <p v-if="signedIn && currentGroup" class="oa-pricing-note">
             {{ t('pricingYourGroup') }}: {{ currentGroup.name }} ({{ formatMultiplier(currentGroup.billing_multiplier) }})
           </p>
+          <p class="oa-pricing-note">{{ t('pricingCreditsNote') }}</p>
         </div>
 
         <div v-if="cards.length" class="oa-pricing-grid">
-          <article v-for="card in cards" :key="card.model.api_name" class="oa-pricing-card">
+          <article v-for="card in cards" :key="card.key" class="oa-pricing-card">
             <div class="oa-pricing-card-head">
               <ModelTile :avatar="card.model.avatar" :name="card.model.display_name" />
               <h2 class="oa-pricing-card-name">{{ card.model.display_name }}</h2>
               <span v-if="!card.model.usable" class="oa-pricing-badge muted">{{ t('modelNotAllowedGroup') }}</span>
             </div>
-            <div class="oa-pricing-id">
-              <code>{{ card.model.api_name }}</code>
-              <button
-                type="button" class="oa-pricing-copy"
-                :aria-label="`${copied === card.model.api_name ? t('copied') : t('copy')}: ${card.model.api_name}`"
-                :title="copied === card.model.api_name ? t('copied') : t('copy')"
-                @click="copyModel(card.model.api_name)"
-              >
-                <IconCheck v-if="copied === card.model.api_name" :size="13" />
-                <IconCopy v-else :size="13" />
-                <span>{{ copied === card.model.api_name ? t('copied') : t('copy') }}</span>
-              </button>
-            </div>
+            <template v-if="card.model.usable && card.model.api_name">
+              <div class="oa-pricing-id">
+                <code>{{ card.model.api_name }}</code>
+                <button
+                  type="button" class="oa-pricing-copy"
+                  :aria-label="`${copied === card.model.api_name ? t('copied') : t('copy')}: ${card.model.api_name}`"
+                  :title="copied === card.model.api_name ? t('copied') : t('copy')"
+                  @click="copyModel(card.model.api_name)"
+                >
+                  <IconCheck v-if="copied === card.model.api_name" :size="13" />
+                  <IconCopy v-else :size="13" />
+                  <span aria-live="polite">{{ copied === card.model.api_name ? t('copied') : t('copy') }}</span>
+                </button>
+              </div>
+              <p v-if="copyError === card.model.api_name" class="oa-pricing-note" role="status">
+                {{ t('copyFailed') }}
+              </p>
+            </template>
             <p v-if="card.model.description" class="oa-pricing-desc">{{ card.model.description }}</p>
             <div class="oa-pricing-badges">
               <span v-for="key in card.badges" :key="key" class="oa-pricing-badge">{{ t(key) }}</span>
@@ -222,16 +317,32 @@ onMounted(() => { void load(); });
                 {{ t('specContext') }} {{ compactNumber(card.model.context_window) }}
               </span>
             </div>
-            <dl class="oa-pricing-rates">
-              <div v-for="row in card.rows" :key="row.labelKey" class="oa-pricing-rate">
-                <dt>{{ t(row.labelKey) }}</dt>
-                <dd>{{ row.value }}</dd>
+            <div v-for="(group, index) in card.groups" :key="index" class="oa-pricing-rates-block">
+              <div v-if="group.bound" class="oa-pricing-tier-head">
+                <span class="oa-pricing-tier-bound">{{ group.bound }}</span>
               </div>
-            </dl>
-            <p class="oa-pricing-unit">{{ t('pricingPerM') }}</p>
+              <dl class="oa-pricing-rates">
+                <div v-for="row in group.tokenRows" :key="row.labelKey" class="oa-pricing-rate">
+                  <dt>{{ t(row.labelKey) }}</dt>
+                  <dd>{{ row.value }}</dd>
+                </div>
+              </dl>
+              <p class="oa-pricing-unit">{{ t('pricingPerM') }}</p>
+              <dl v-if="group.request" class="oa-pricing-rates oa-pricing-request">
+                <div class="oa-pricing-rate">
+                  <dt>{{ t(group.request.labelKey) }}</dt>
+                  <dd>{{ group.request.value }}</dd>
+                </div>
+              </dl>
+            </div>
           </article>
         </div>
-        <p v-else class="oa-pricing-state">{{ t('pricingEmpty') }}</p>
+        <div v-else class="oa-pricing-state">
+          <p>{{ t('pricingEmpty') }}</p>
+          <button v-if="hasFilters" type="button" class="oa-pricing-btn" @click="clearFilters">
+            {{ t('pricingClearFilters') }}
+          </button>
+        </div>
       </template>
     </main>
   </div>

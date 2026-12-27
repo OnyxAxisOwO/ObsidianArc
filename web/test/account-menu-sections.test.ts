@@ -34,7 +34,9 @@ async function openMenu(account: Account): Promise<HTMLElement> {
   app.mount(host);
   await nextTick();
   host.querySelector<HTMLButtonElement>('.oa-account-btn')!.click();
-  await vi.waitFor(() => expect(host.querySelector('.oa-acct-head')).not.toBeNull());
+  // The menu content is a lazy chunk; under a parallel suite the first
+  // import can take longer than waitFor's one-second default.
+  await vi.waitFor(() => expect(host.querySelector('.oa-acct-head')).not.toBeNull(), { timeout: 5_000 });
   await nextTick();
   return document.querySelector<HTMLElement>('.oa-menu-account')!;
 }

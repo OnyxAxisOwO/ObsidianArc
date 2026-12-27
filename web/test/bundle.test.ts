@@ -11,13 +11,13 @@ import { zhAdmin } from '../src/i18n.admin.zh';
 //
 // The main entry bundle must not pull in the lazy-loaded chunks: the admin
 // shell, the terminal, the Chinese dictionary and the backoffice's half of it,
-// the LaTeX renderer, the public front page and the landing page. Those seven
-// are the only splits this project has, and each is deliberate — a quarter of
-// the code most accounts can never reach, a panel every account may open and
-// few ever will, a dictionary only half the readers need and a part of it only
-// the Chinese-reading administrators do, a renderer only a maths answer wakes,
-// a marketing page and a landing page only an instance that has chosen one
-// ever draws.
+// the LaTeX renderer, the public front page, the landing page, the model
+// square, the account menu content, the folder list, the model details sheet,
+// the image lab and provider sign-up completion. Each split is deliberate — a
+// quarter of the code most accounts can never reach, a panel every account may
+// open and few ever will, a dictionary only half the readers need and a part
+// of it only the Chinese-reading administrators do, a renderer only a maths
+// answer wakes, pages only some visitors open, and screens loaded on demand.
 describe('code splitting invariants in production bundle', () => {
   const assetsDir = path.resolve(__dirname, '../../internal/web/dist/assets');
 
@@ -73,12 +73,13 @@ describe('code splitting invariants in production bundle', () => {
     expect(pluginFiles, `plugin chunks: ${pluginFiles.join(', ')}`).toHaveLength(pluginNames.length);
     const core = files.filter((f) => !pluginFiles.includes(f));
 
-    // Exactly twenty-two besides the plugins', and deliberately exact: the project ships no fonts, no
-    // images and no other chunks, so an extra file is either a split that
-    // was not meant to happen or an asset nobody decided to ship. Route-level
-    // splitting in particular produces a dozen of these on its own and is
-    // switched off for everything but the backoffice and the terminal — see
-    // src/router. It was five until the terminal moved out of the backoffice
+    // Exactly twenty-four besides the plugins', and deliberately exact: the
+    // project ships no fonts, no images and no other chunks, so an extra file
+    // is either a split that was not meant to happen or an asset nobody
+    // decided to ship. Route-level splitting in particular produces a dozen
+    // of these on its own and is switched off for everything but the lazy
+    // routes and panels listed below — see src/router. It was five until the
+    // terminal moved out of the backoffice
     // into every account's menu, six until the front page arrived, and seven
     // when the landing page moved out of RootView's static imports.
     // Nine since the backoffice's own stylesheet moved out of the entry's:

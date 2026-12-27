@@ -6,6 +6,8 @@
 // at a group multiplier of 1; multiplying by the selected group's multiplier
 // makes the card match what billing actually charges that group.
 
+import { compactNumber } from './format';
+
 export type PricingMode = 'legacy' | 'per_million';
 export type TierMode = 'flat' | 'progressive';
 
@@ -26,12 +28,25 @@ export interface PricingQuoteLegacy {
   reasoning_per_1k: number;
 }
 
+export interface PricingQuoteTier {
+  up_to_tokens: number;
+  input_price_per_m: number;
+  output_price_per_m: number;
+  thinking_price_per_m: number;
+  cache_read_price_per_m: number;
+  cache_write_per_m: number;
+  cache_write_1h_per_m: number;
+  request_price: number;
+  multiplier?: number;
+}
+
 export interface PricingQuote {
   mode: PricingMode;
   per_million?: PricingQuotePerMillion;
   legacy?: PricingQuoteLegacy;
   tiered?: boolean;
   tier_mode?: TierMode;
+  tiers?: PricingQuoteTier[];
 }
 
 export interface PricingModel {
@@ -68,6 +83,17 @@ export interface PricingResponse {
   current_group?: PricingGroup | null;
 }
 
+export interface ResolvedTier {
+  upToTokens: number;
+  input: number;
+  output: number;
+  thinking: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cacheWrite1h: number;
+  request: number;
+}
+
 export interface ResolvedRates {
   mode: PricingMode;
   /** Token rates are always per 1M tokens; legacy per-1k weights are scaled. */
@@ -81,6 +107,7 @@ export interface ResolvedRates {
   request: number;
   tiered: boolean;
   tierMode: TierMode | '';
+  tiers: ResolvedTier[];
 }
 
 /** Mirrors quota.Service.BillingFor: a missing or non-positive multiplier is 1x. */
@@ -104,13 +131,26 @@ export function resolveRates(quote: PricingQuote): ResolvedRates {
     const cacheRead = p.cache_read_per_m < 0 ? input : nonNegative(p.cache_read_per_m);
     const cacheWrite = p.cache_write_per_m < 0 ? input : nonNegative(p.cache_write_per_m);
     const cacheWrite1h = p.cache_write_1h_per_m < 0 ? cacheWrite : nonNegative(p.cache_write_1h_per_m);
-    const tiered = !!quote.tiered;
+    // Each bracket arrives already resolved at group multiplier 1, including
+    // its model/tier multiplier and inherited thinking/cache rates.
+    const tiers: ResolvedTier[] = (quote.tiers ?? []).map((tier) => ({
+      upToTokens: Math.max(0, Math.trunc(tier.up_to_tokens) || 0),
+      input: nonNegative(tier.input_price_per_m),
+      output: nonNegative(tier.output_price_per_m),
+      thinking: nonNegative(tier.thinking_price_per_m),
+      cacheRead: nonNegative(tier.cache_read_price_per_m),
+      cacheWrite: nonNegative(tier.cache_write_per_m),
+      cacheWrite1h: nonNegative(tier.cache_write_1h_per_m),
+      request: nonNegative(tier.request_price),
+    }));
+    const tiered = !!quote.tiered || tiers.length > 0;
     return {
       mode: 'per_million',
       input, output, thinking, cacheRead, cacheWrite, cacheWrite1h,
       request: nonNegative(p.request_price),
       tiered,
       tierMode: tiered ? (quote.tier_mode ?? 'flat') : '',
+      tiers,
     };
   }
   const legacy = quote.legacy ?? { request: 0, input_per_1k: 0, output_per_1k: 0, reasoning_per_1k: 0 };
@@ -127,6 +167,7 @@ export function resolveRates(quote: PricingQuote): ResolvedRates {
     request: nonNegative(legacy.request),
     tiered: false,
     tierMode: '',
+    tiers: [],
   };
 }
 
@@ -142,6 +183,16 @@ export function applyGroupMultiplier(rates: ResolvedRates, multiplier: number): 
     cacheWrite: rates.cacheWrite === null ? null : scale(rates.cacheWrite),
     cacheWrite1h: rates.cacheWrite1h === null ? null : scale(rates.cacheWrite1h),
     request: scale(rates.request),
+    tiers: rates.tiers.map((tier) => ({
+      ...tier,
+      input: scale(tier.input),
+      output: scale(tier.output),
+      thinking: scale(tier.thinking),
+      cacheRead: scale(tier.cacheRead),
+      cacheWrite: scale(tier.cacheWrite),
+      cacheWrite1h: scale(tier.cacheWrite1h),
+      request: scale(tier.request),
+    })),
   };
 }
 
@@ -151,6 +202,12 @@ export function formatPrice(value: number): string {
   if (rounded > 0) return String(rounded);
   // A truly tiny legacy weight must not round to "0" and read as free.
   return value.toPrecision(2);
+}
+
+export function tierBoundLabel(tier: { upToTokens: number }, previousUpTo: number): string {
+  if (tier.upToTokens > 0) return `≤${compactNumber(tier.upToTokens)}`;
+  if (previousUpTo > 0) return `>${compactNumber(previousUpTo)}`;
+  return '∞';
 }
 
 export function formatMultiplier(value: number): string {
