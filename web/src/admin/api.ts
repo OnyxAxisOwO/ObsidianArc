@@ -341,6 +341,8 @@ export interface AdminModel {
   supports_tools: boolean;
   supports_image_gen: boolean;
   supports_chat_image_gen: boolean;
+  supports_tts: boolean;
+  supports_asr: boolean;
   emulate_tools: boolean;
   request_override?: string;
   context_window: number;
@@ -1003,6 +1005,8 @@ export interface AdminModelInput {
   supports_tools?: boolean;
   supports_image_gen?: boolean;
   supports_chat_image_gen?: boolean;
+  supports_tts?: boolean;
+  supports_asr?: boolean;
   emulate_tools?: boolean;
   context_window?: number;
   max_output_tokens?: number;

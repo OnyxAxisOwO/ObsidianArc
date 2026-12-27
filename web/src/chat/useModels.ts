@@ -22,6 +22,16 @@ interface ModelCapabilities {
   supports_image_gen: boolean;
   /** It draws inside a conversation, which is what the transcript marks. */
   supports_chat_image_gen: boolean;
+  /**
+   * Serves /v1/audio/speech. Audio models are not offered in the chat picker.
+   * Optional so an older API response without the audio flags still parses.
+   */
+  supports_tts?: boolean;
+  /**
+   * Serves /v1/audio/transcriptions. Audio models are not offered in the chat
+   * picker. Optional for the same reason as supports_tts.
+   */
+  supports_asr?: boolean;
   context_window: number;
   max_output_tokens: number;
 }
@@ -141,6 +151,18 @@ export const models = ref<AvailableModel[]>([]);
 export const selectedID = ref('');
 export const reasoning = ref<ReasoningState>({ enabled: false, effort: 'medium' });
 
+// Audio models are marked for the speech or transcription endpoint, not for a
+// conversation. They stay in `models` so the image lab, key restrictions and
+// the backoffice can still see them, while the chat picker and default-model
+// fallback only ever consider the models a conversation can actually call.
+export function isAudioModel(model: Pick<ModelCapabilities, 'supports_tts' | 'supports_asr'> | null | undefined): boolean {
+  return !!model && (model.supports_tts === true || model.supports_asr === true);
+}
+
+export const chatModels = computed<AvailableModel[]>(() =>
+  models.value.filter((model) => !isAudioModel(model)),
+);
+
 // Whether the account's list has come back, or failed, since sign-in. Until it
 // has, an empty picker only means the list has not arrived yet; the setup card
 // waits for this rather than telling every reload that no models are configured.
@@ -168,7 +190,7 @@ onSignOut(() => {
 // lab's box. What image generation in a conversation means is a separate
 // capability, `supports_chat_image_gen`, which the picker reads as a tag.
 export const currentModel = computed<AvailableModel | null>(
-  () => models.value.find((model) => model.id === selectedID.value) ?? null,
+  () => models.value.find((model) => model.id === selectedID.value && !isAudioModel(model)) ?? null,
 );
 
 /** Reads the defaults for the next conversation from the current account. */
@@ -179,7 +201,7 @@ export function restorePreferences(useCatalogue = false): void {
   // account's choice, so it is cleared rather than kept.
   selectedID.value = typeof stored === 'string' ? stored : '';
   if (useCatalogue && models.value.length) {
-    const usable = models.value.filter((model) => model.usable !== false);
+    const usable = chatModels.value.filter((model) => model.usable !== false);
     if (!usable.some((model) => model.id === selectedID.value)) selectedID.value = usable[0]?.id ?? '';
   }
 
@@ -195,7 +217,7 @@ export function restorePreferences(useCatalogue = false): void {
 
 export function selectModel(modelID: string): void {
   const model = models.value.find((entry) => entry.id === modelID);
-  if (!model || model.usable === false) return;
+  if (!model || model.usable === false || isAudioModel(model)) return;
   selectedID.value = modelID;
   syncPreferences({ default_model_id: modelID });
 }
@@ -218,9 +240,9 @@ export async function loadModels(): Promise<void> {
   listed.value = true;
   models.value = result.models;
 
-  const usable = result.models.filter((model) => model.usable !== false);
   // A remembered model that is gone, or that this account may see but not
   // use, falls back rather than leaving the composer pointing at nothing.
+  const usable = chatModels.value.filter((model) => model.usable !== false);
   if (!usable.some((model) => model.id === selectedID.value)) {
     selectedID.value = usable[0]?.id ?? '';
   }

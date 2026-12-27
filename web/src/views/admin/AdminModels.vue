@@ -447,6 +447,8 @@ function portable(row: AdminModel): Record<string, unknown> {
     supports_tools: row.supports_tools,
     supports_image_gen: row.supports_image_gen,
     supports_chat_image_gen: row.supports_chat_image_gen,
+    supports_tts: row.supports_tts,
+    supports_asr: row.supports_asr,
     emulate_tools: row.emulate_tools,
     context_window: row.context_window,
     max_output_tokens: row.max_output_tokens,
@@ -655,6 +657,8 @@ let sortState: SortState | null = null;
         <OaBadgeRow>
           <OaBadge v-if="row.supports_image_gen" tone="muted">{{ t('canImageGen') }}</OaBadge>
           <OaBadge v-if="row.supports_chat_image_gen" tone="muted">{{ t('canChatImageGen') }}</OaBadge>
+          <OaBadge v-if="row.supports_tts" tone="muted">{{ t('canTTS') }}</OaBadge>
+          <OaBadge v-if="row.supports_asr" tone="muted">{{ t('canASR') }}</OaBadge>
           <OaBadge v-if="row.supports_reasoning" tone="muted">{{ t('canThinks') }}</OaBadge>
           <OaBadge v-if="row.supports_vision" tone="muted">{{ t('canSees') }}</OaBadge>
           <OaBadge v-if="row.supports_images && !row.supports_vision" tone="muted">

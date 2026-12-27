@@ -71,3 +71,28 @@ it('uses the selected model’s tiers and applies its preferences when a convers
   expect(selectedID.value).toBe('b');
   expect(reasoning.value.effort).toBe('deep');
 });
+
+it('does not offer audio models as the default chat model', async () => {
+  const catalogue = [
+    { id: 'tts', display_name: 'Speaker', supports_tts: true, supports_asr: false },
+    { id: 'asr', display_name: 'Listener', supports_tts: false, supports_asr: true },
+    { id: 'b', display_name: 'Chatter', supports_tts: false, supports_asr: false },
+  ] as AvailableModel[];
+  adopt(makeAccount());
+  vi.spyOn(api, 'patch').mockResolvedValue({ preferences: {} });
+  vi.spyOn(api, 'get').mockResolvedValue({ models: catalogue });
+  models.value = catalogue;
+  selectedID.value = 'b';
+  const host = document.createElement('div');
+  document.body.append(host);
+  app = createApp(ChatSection);
+  app.mount(host);
+  await settle();
+  const select = host.querySelectorAll<HTMLButtonElement>('button.oa-select')[0]!;
+  select.click();
+  await settle();
+  const labels = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map((entry) => entry.textContent?.trim());
+  expect(labels).toContain('Chatter');
+  expect(labels).not.toContain('Speaker');
+  expect(labels).not.toContain('Listener');
+});

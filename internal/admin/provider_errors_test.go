@@ -76,7 +76,7 @@ func TestEncodedCredentialEchoDoesNotReachDetectionOrHealth(t *testing.T) {
 func TestProviderDiagnosticsDoNotReachAdminResponses(t *testing.T) {
 	for _, kind := range []adapter.ErrorKind{
 		adapter.ErrorAuth, adapter.ErrorRateLimit, adapter.ErrorInvalidRequest,
-		adapter.ErrorImagesUnsupported, adapter.ErrorRefusal, adapter.ErrorUpstream, adapter.ErrorNetwork,
+		adapter.ErrorImagesUnsupported, adapter.ErrorAudioUnsupported, adapter.ErrorRefusal, adapter.ErrorUpstream, adapter.ErrorNetwork,
 	} {
 		var response *httpx.Error
 		err := translateAdapterError(&adapter.Error{Kind: kind, Message: "private diagnostic"})

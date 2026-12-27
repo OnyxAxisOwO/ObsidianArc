@@ -39,6 +39,12 @@ func TestTranslateUpstreamAnswersEachCodeWithItsOwnStatusAndSentence(t *testing.
 			"This model does not accept images.",
 		},
 		{
+			"audio unsupported",
+			&adapter.Error{Kind: adapter.ErrorAudioUnsupported, Message: "provider x has no audio endpoint"},
+			http.StatusBadRequest, "invalid_request_error", "audio_unsupported",
+			"This model does not accept audio.",
+		},
+		{
 			"upstream failure",
 			&adapter.Error{Kind: adapter.ErrorUpstream, Message: "internal error at endpoint /v2"},
 			http.StatusBadGateway, "server_error", "provider_error",

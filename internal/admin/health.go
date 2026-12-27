@@ -124,11 +124,12 @@ func (h *Handlers) probeAllHealth(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return httpx.Internal(err)
 	}
-	// Image-only models cannot answer a chat "ping" probe; exclude them from
-	// synthetic chat probing so they are not falsely recorded as down.
+	// Audio models and image-only models cannot answer a chat "ping" probe;
+	// use the background checker's rule so the two paths agree and neither
+	// records them as down.
 	records := make([]model.Model, 0, len(allRecords))
 	for _, record := range allRecords {
-		if record.SupportsImageGen && !record.SupportsChatImageGen {
+		if !health.Probeable(record) {
 			continue
 		}
 		records = append(records, record)

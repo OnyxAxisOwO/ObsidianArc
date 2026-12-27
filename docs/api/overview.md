@@ -34,6 +34,8 @@ Content-Type: application/json
 | `POST /v1/messages/count_tokens` | 输入 Token 估算 |
 | `POST /v1/responses` | Responses |
 | `POST /v1/images/generations` | 图像生成 |
+| `POST /v1/audio/speech` | 语音合成（OpenAI TTS） |
+| `POST /v1/audio/transcriptions` | 语音转文字（OpenAI Whisper） |
 
 先通过[模型列表](./models)获取名称，再发起生成请求。示例中的 `your-model` 都需要替换成实际返回的模型 `id`。
 

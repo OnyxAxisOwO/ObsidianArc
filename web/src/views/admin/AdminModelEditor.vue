@@ -7,7 +7,7 @@
 // they were when this was part of the page: the object is the page's own
 // reactive form, so a field typed here is the field the page saves.
 
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import type { AdminModel, Group, Meta, ModelHealth, Provider, UsageBreakdown } from '@/admin/api';
 import OaBadge from '@/components/OaBadge.vue';
@@ -108,17 +108,116 @@ const routeChoices = computed(() => [
     .map((entry) => ({ value: entry.id, label: `${entry.display_name} — ${maskProvider(entry.provider_name)}` })),
 ]);
 
-// An image model's whole cost is its per-request weight: there are no tokens
-// to charge for, so the three token weights multiply out to nothing. That
-// weight starts at zero while the token weights start at one, so ticking this
-// box and saving used to produce a model that is free to use however often —
-// which is not what turning image generation on is meant to mean. Seeded
-// rather than enforced: an operator who wants it free can still set it back.
-// It runs from the switch, not a watch on the flag: a watch also fires when
-// open() loads a stored image model, and a free one saved at 0 came back as 1.
+// Image and audio models have no token charge to fall back on: their whole
+// price is per request (requestWeight in legacy mode, requestPrice in
+// per_million mode), which starts at zero. Turning one of those capabilities
+// on from none seeds a non-zero price so saving the model is not free by
+// accident, and remembers the prior value so turning the last such switch off
+// restores it. Switching pricing mode while one is on seeds the newly active
+// mode too. Editing a stored model never seeds: only an operator transition
+// does, and a replaced form (duplicate) starts a fresh session.
+const PER_REQUEST_SEED = { legacy: 1, per_million: 0.01 } as const;
+
+type PricingField = 'requestWeight' | 'requestPrice';
+
+interface FieldSeed {
+  seeded: boolean;
+  previous: number;
+}
+
+interface PerRequestSeed {
+  requestWeight: FieldSeed;
+  requestPrice: FieldSeed;
+}
+
+let perRequestSeed: PerRequestSeed | null = null;
+let observedForm: ModelForm | null = null;
+let observedMode: ModelForm['pricingMode'] | null = null;
+
+function perRequestCapabilityOn(): boolean {
+  return form.value.imageGen || form.value.tts || form.value.asr;
+}
+
+function activePricingField(): PricingField {
+  return form.value.pricingMode === 'per_million' ? 'requestPrice' : 'requestWeight';
+}
+
+function seedActiveMode(): void {
+  const current = form.value;
+  const field = activePricingField();
+  const value = current[field] ?? 0;
+  if (value !== 0) return;
+  perRequestSeed ??= {
+    requestWeight: { seeded: false, previous: 0 },
+    requestPrice: { seeded: false, previous: 0 },
+  };
+  const slot = perRequestSeed[field];
+  // Already seeded in this session and now zero means the operator cleared it;
+  // do not seed over that edit.
+  if (slot.seeded) return;
+  slot.seeded = true;
+  slot.previous = value;
+  current[field] = field === 'requestPrice' ? PER_REQUEST_SEED.per_million : PER_REQUEST_SEED.legacy;
+}
+
+function restorePerRequestPricing(): void {
+  const current = form.value;
+  if (!perRequestSeed || perRequestCapabilityOn()) return;
+  const seed = perRequestSeed;
+  perRequestSeed = null;
+  // Restore each field only while it still holds the value this session
+  // seeded, so an operator's own edit is never overwritten.
+  if (seed.requestWeight.seeded && current.requestWeight === PER_REQUEST_SEED.legacy) {
+    current.requestWeight = seed.requestWeight.previous;
+  }
+  if (seed.requestPrice.seeded && current.requestPrice === PER_REQUEST_SEED.per_million) {
+    current.requestPrice = seed.requestPrice.previous;
+  }
+}
+
+// The parent replaces the form object when it opens another model or makes a
+// duplicate while this component stays mounted. A new form is a new edit
+// session; a pricing-mode change inside the same form seeds the new field.
+watch(
+  () => [form.value, form.value.pricingMode] as const,
+  ([current, mode]) => {
+    if (current !== observedForm) {
+      observedForm = current;
+      observedMode = mode;
+      perRequestSeed = null;
+      return;
+    }
+    if (mode !== observedMode) {
+      observedMode = mode;
+      if (perRequestCapabilityOn()) seedActiveMode();
+    }
+  },
+  { immediate: true },
+);
+
+function togglePerRequestCapability(set: (on: boolean) => void, on: boolean): void {
+  const wasOn = perRequestCapabilityOn();
+  set(on);
+  if (!on) {
+    restorePerRequestPricing();
+    return;
+  }
+  // Only the transition from no per-request capability to one seeds a price:
+  // enabling another while one is already on must not change an existing
+  // model's free price.
+  if (!wasOn) seedActiveMode();
+}
+
 function setImageGen(on: boolean): void {
-  form.value.imageGen = on;
-  if (on && !form.value.requestWeight) form.value.requestWeight = 1;
+  togglePerRequestCapability((value) => { form.value.imageGen = value; }, on);
+}
+
+function setTTS(on: boolean): void {
+  togglePerRequestCapability((value) => { form.value.tts = value; }, on);
+}
+
+function setASR(on: boolean): void {
+  togglePerRequestCapability((value) => { form.value.asr = value; }, on);
 }
 
 // Computed so a render does not hand the select a new array, and so the
@@ -306,6 +405,18 @@ defineExpose({
         v-model="form.chatImageGen"
         :label="t('capChatImageGen')"
         :hint="t('capChatImageGenHint')"
+      />
+      <OaSwitchField
+        :model-value="form.tts"
+        :label="t('capTTS')"
+        :hint="t('capTTSHint')"
+        @update:model-value="setTTS"
+      />
+      <OaSwitchField
+        :model-value="form.asr"
+        :label="t('capASR')"
+        :hint="t('capASRHint')"
+        @update:model-value="setASR"
       />
       <OaSwitchField v-model="form.reasoning" :label="t('capReasoning')" :hint="t('capReasoningHint')" />
       <OaSwitchField v-model="form.images" :label="t('capImages')" :hint="t('capImagesHint')" />

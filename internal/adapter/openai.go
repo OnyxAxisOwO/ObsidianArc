@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -1074,6 +1076,240 @@ func (openAIAdapter) GenerateImage(ctx context.Context, client *http.Client, p P
 		})
 	}
 	return out, nil
+}
+
+// Speech sends a text-to-speech request as JSON. Fields stays raw so parameters
+// this build does not model (and large integers) cross the gateway untouched;
+// only model is replaced, by the operator's upstream identifier.
+func (openAIAdapter) Speech(ctx context.Context, client *http.Client, p Provider, req SpeechRequest) (*AudioResponse, error) {
+	endpoint := speechEndpoint(p.BaseURL)
+	body := make(map[string]json.RawMessage, len(req.Fields)+1)
+	for key, raw := range req.Fields {
+		if key == "model" {
+			continue
+		}
+		body[key] = raw
+	}
+	model, err := json.Marshal(req.Model)
+	if err != nil {
+		return nil, &Error{Kind: ErrorInvalidRequest, Message: "Could not encode the request.", cause: err}
+	}
+	body["model"] = model
+	response, err := postJSON(ctx, client, p, endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	result, err := audioResponse(p, endpoint, response, isSpeechResponseType)
+	if err != nil {
+		return nil, err
+	}
+	return requireSpeechByte(result, response.StatusCode)
+}
+
+// requireSpeechByte confirms a speech answer carries audio before the handler
+// commits a 200 and bills the request. A 200 with an empty body, an unknown
+// length that ends before its first byte, or a failed first read is a failed
+// synthesis. The peeked byte is put back in front of the provider stream, which
+// remains responsible for Close. Transcriptions are not held to this rule: a
+// silent recording may legitimately produce an empty transcript.
+func requireSpeechByte(result *AudioResponse, status int) (*AudioResponse, error) {
+	var first [1]byte
+	n, err := result.Body.Read(first[:])
+	for n == 0 && err == nil {
+		n, err = result.Body.Read(first[:])
+	}
+	if n == 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		_ = result.Body.Close()
+		if n == 0 && errors.Is(err, io.EOF) {
+			return nil, &Error{
+				Kind:    ErrorUpstream,
+				Status:  status,
+				Message: "The provider returned an empty speech response.",
+			}
+		}
+		return nil, unreadable(err, "The provider returned a speech response we could not read.")
+	}
+	body := result.Body
+	result.Body = prefixedReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(first[:]), body),
+		Closer: body,
+	}
+	return result, nil
+}
+
+// prefixedReadCloser puts consumed bytes back in front of a stream while
+// leaving Close on the stream that opened it.
+type prefixedReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// Transcribe forwards a multipart transcription form, keeping the caller's
+// file bytes, filename, part type and extra fields while replacing the model.
+func (openAIAdapter) Transcribe(ctx context.Context, client *http.Client, p Provider, req TranscriptionRequest) (*AudioResponse, error) {
+	endpoint := transcriptionsEndpoint(p.BaseURL)
+	contentType, encoded, err := transcriptionForm(req)
+	if err != nil {
+		return nil, err
+	}
+	response, err := post(ctx, client, p, endpoint, contentType, encoded)
+	if err != nil {
+		return nil, err
+	}
+	return audioResponse(p, endpoint, response, isTranscriptionResponseType)
+}
+
+// isSpeechResponseType accepts audio bytes and the generic binary type some
+// compatible servers send instead. Text, HTML and JSON are refused: a login
+// page or error envelope must never be relayed and billed as speech.
+func isSpeechResponseType(mediaType string) bool {
+	return strings.HasPrefix(mediaType, "audio/") || mediaType == "application/octet-stream"
+}
+
+// isTranscriptionResponseType accepts JSON and the textual transcript formats
+// OpenAI's transcription endpoint can return (plain text, SRT and VTT labels),
+// while still refusing HTML pages and non-text bodies.
+func isTranscriptionResponseType(mediaType string) bool {
+	if mediaType == "application/json" || mediaType == "application/x-subrip" || mediaType == "application/srt" {
+		return true
+	}
+	return strings.HasPrefix(mediaType, "text/") && mediaType != "text/html"
+}
+
+// audioResponse keeps the provider's answer from being relayed and billed
+// without checking what it is: only HTTP 200 with the endpoint's expected media
+// type, and only an identity content encoding, is an answer. The adapter asks
+// for identity and the transport does not decompress for it, so a compressed
+// body would reach the caller as unreadable bytes while its Content-Encoding is
+// dropped. Any other status is classified as an upstream failure, and any
+// other successful status, content type or encoding is an upstream error so
+// the caller gets a neutral envelope instead of provider content.
+func audioResponse(p Provider, endpoint string, response *http.Response, accept func(string) bool) (*AudioResponse, error) {
+	if response.StatusCode != http.StatusOK {
+		defer response.Body.Close()
+		if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
+			return nil, &Error{Kind: ErrorUpstream, Status: response.StatusCode,
+				Message: fmt.Sprintf("The provider answered HTTP %d instead of 200.", response.StatusCode)}
+		}
+		return nil, classifyHTTP(p, endpoint, response.StatusCode,
+			response.Header.Get("Retry-After"), readErrorBody(response), false)
+	}
+	if !identityEncodingOnly(response.Header) {
+		_ = response.Body.Close()
+		return nil, &Error{Kind: ErrorUpstream, Status: response.StatusCode,
+			Message: "The provider returned a compressed audio response this server will not accept."}
+	}
+	contentType := response.Header.Get("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil || !accept(mediaType) {
+		_ = response.Body.Close()
+		return nil, &Error{Kind: ErrorUpstream, Status: response.StatusCode,
+			Message: fmt.Sprintf("The provider answered with an unexpected content type %q.", contentType)}
+	}
+	if mediaType == "application/json" {
+		payload, readErr := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		if readErr != nil {
+			return nil, unreadable(readErr, "The provider returned a transcription response we could not read.")
+		}
+		if invalid := validateTranscriptionJSON(payload); invalid != nil {
+			return nil, invalid
+		}
+		// Re-wrap the bytes already read so callers still receive the provider's
+		// JSON verbatim (verbose_json and any future fields included).
+		response.Body = io.NopCloser(bytes.NewReader(payload))
+	}
+	return &AudioResponse{ContentType: contentType, Body: response.Body}, nil
+}
+
+// validateTranscriptionJSON treats a valid JSON object carrying a non-null
+// top-level error as an upstream failure: some compatible gateways answer 200
+// with an error envelope, and relaying it would leak provider diagnostics and
+// bill a failed transcription. A body that is not a JSON object despite an
+// application/json content type is unreadable rather than passed through.
+func validateTranscriptionJSON(payload []byte) *Error {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &object); err != nil || object == nil {
+		return &Error{Kind: ErrorUpstream, Message: "The provider returned a transcription response we could not read."}
+	}
+	if raw, present := object["error"]; present {
+		value := bytes.TrimSpace(raw)
+		if len(value) > 0 && !bytes.Equal(value, []byte("null")) {
+			return &Error{Kind: ErrorUpstream, Message: "The provider returned an error."}
+		}
+	}
+	return nil
+}
+
+// identityEncodingOnly reports whether Content-Encoding is absent or exactly
+// the single identity token, case-insensitively. A list such as "identity,
+// gzip" still carries a coding this server will not decode, so it is refused.
+func identityEncodingOnly(header http.Header) bool {
+	var encodings []string
+	for _, raw := range header.Values("Content-Encoding") {
+		for _, token := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(token); trimmed != "" {
+				encodings = append(encodings, strings.ToLower(trimmed))
+			}
+		}
+	}
+	if len(encodings) == 0 {
+		return true
+	}
+	return len(encodings) == 1 && encodings[0] == "identity"
+}
+
+// RFC 7578 expects the part's filename in a plain quoted parameter. mime.
+// FormatMediaType moves non-ASCII names into filename*= alone, which strict
+// upstreams ignore and then lose the extension; keep filename= present with
+// raw UTF-8 and escape quotes/backslashes while dropping line breaks so a
+// filename cannot split the part header.
+var formDispositionEscaper = strings.NewReplacer("\\", "\\\\", `"`, `\"`, "\r", "", "\n", "")
+
+func formDisposition(name, filename string) string {
+	return fmt.Sprintf(`form-data; name="%s"; filename="%s"`,
+		formDispositionEscaper.Replace(name), formDispositionEscaper.Replace(filename))
+}
+
+func transcriptionForm(req TranscriptionRequest) (string, []byte, error) {
+	var buffer bytes.Buffer
+	form := multipart.NewWriter(&buffer)
+	encodeErr := func(err error) (string, []byte, error) {
+		return "", nil, &Error{Kind: ErrorInvalidRequest, Message: "Could not encode the request.", cause: err}
+	}
+	if err := form.WriteField("model", req.Model); err != nil {
+		return encodeErr(err)
+	}
+	for _, field := range req.Fields {
+		if field.Name == "" || field.Name == "model" || field.Name == "file" {
+			continue
+		}
+		if err := form.WriteField(field.Name, field.Value); err != nil {
+			return encodeErr(err)
+		}
+	}
+	fieldName := req.File.FieldName
+	if fieldName == "" {
+		fieldName = "file"
+	}
+	headers := make(textproto.MIMEHeader)
+	headers.Set("Content-Disposition", formDisposition(fieldName, req.File.Filename))
+	contentType := req.File.ContentType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	headers.Set("Content-Type", contentType)
+	part, err := form.CreatePart(headers)
+	if err != nil {
+		return encodeErr(err)
+	}
+	if _, err := part.Write(req.File.Data); err != nil {
+		return encodeErr(err)
+	}
+	if err := form.Close(); err != nil {
+		return encodeErr(err)
+	}
+	return form.FormDataContentType(), buffer.Bytes(), nil
 }
 
 // imageEditForm encodes an edit request the way that endpoint takes it:

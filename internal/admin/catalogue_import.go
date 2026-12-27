@@ -442,6 +442,8 @@ func (e modelImport) request(providerID string, grants *[]model.ModelGroupGrant)
 		SupportsTools:         &capabilities.SupportsTools,
 		SupportsImageGen:      &capabilities.SupportsImageGen,
 		SupportsChatImageGen:  &capabilities.SupportsChatImageGen,
+		SupportsTTS:           &capabilities.SupportsTTS,
+		SupportsASR:           &capabilities.SupportsASR,
 		EmulateTools:          &capabilities.EmulateTools,
 		ContextWindow:         &capabilities.ContextWindow,
 		MaxOutputTokens:       &capabilities.MaxOutputTokens,

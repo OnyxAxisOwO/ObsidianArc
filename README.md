@@ -41,6 +41,7 @@
   - `POST /v1/messages` 与 `POST /v1/messages/count_tokens`（Anthropic Messages 兼容，支持 Claude Code）
   - `POST /v1/responses`（OpenAI Responses 兼容，支持 Codex 等开发工具）
   - `POST /v1/images/generations`（图像生成）
+  - `POST /v1/audio/speech` 与 `POST /v1/audio/transcriptions`（OpenAI 兼容语音合成与语音转文字）
   - `GET /v1/models` 与 `GET /v1/models/{id}`（模型列表与详情）
   - 支持工具调用（Tool Calling / Function Calling）的统一协议转换。
 - **管理工作台（Workbench）与终端**：管理后台采用模块化工作台架构，提供清晰的分组导航、响应式选项卡与设置变更提示。右上角账户菜单里的**终端**是一个命令行界面，所有账号都能用（用户组可以关掉），每个人只能运行自己在页面上本来就能做的事：普通用户管理自己的资料、密钥、对话、项目、额度、反馈与生图记录，管理员另外获得其授权对应的全部后台命令（`user`、`group`、`model`、`health`、`usage` 等）。覆盖全部后台管理接口和账户侧所有可设置、可更改的接口，支持多标签页、双语 `help`、Tab 补全与 `--json` 输出；设置 `OBSIDIAN_SSH_ADDR` 后可通过 `ssh 用户名@域名` 直接连接（连上的是终端，不是服务器 shell），并可作为单条命令被脚本调用。
@@ -153,6 +154,7 @@ Release images are available at `ghcr.io/onyxaxisowo/obsidianarc:latest` for Lin
   - `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages format, compatible with Claude Code)
   - `POST /v1/responses` (OpenAI Responses format, compatible with Codex)
   - `POST /v1/images/generations` (image generation)
+  - `POST /v1/audio/speech` and `POST /v1/audio/transcriptions` (OpenAI-compatible speech synthesis and transcription)
   - `GET /v1/models` and `GET /v1/models/{id}` (model listings)
   - Unified tool calling and function calling format conversion.
 - **Admin Workbench & Terminal**: Modular administration workbench with categorized navigation, responsive tabs, and unsaved-settings indicators. The **Terminal** in the account menu is a command line every account can open (a group can switch it off), and it runs only what that account could already do on its own screens: an ordinary account manages its own profile, keys, conversations, projects, credit, feedback and image history, and an administrator also gets the backoffice commands their grants cover (`user`, `group`, `model`, `health`, `usage`, …). It covers every administrative endpoint and every account-side setting that can be changed, with bilingual `help`, tab completion, and `--json` output. Setting `OBSIDIAN_SSH_ADDR` serves the same terminal over SSH (`ssh user@host`), scriptable one command at a time.
@@ -177,11 +179,11 @@ Release images are available at `ghcr.io/onyxaxisowo/obsidianarc:latest` for Lin
 
 | 指标 / Metric | 实测数据 / Measurement |
 | --- | --- |
-| 二进制体积 / Binary size | 28.59 MB（Linux amd64，内含约 2.8 MB 的插件运行时、0.43 MB 的 brotli 前端副本及 0.41 MB 的时区数据。使用 `-tags nosqlite` 构建的版本为 24.89 MB） |
+| 二进制体积 / Binary size | 29.34 MB（Linux amd64，内含约 2.8 MB 的插件运行时、0.44 MB 的 brotli 前端副本及 0.41 MB 的时区数据。使用 `-tags nosqlite` 构建的版本为 25.64 MB） |
 | 冷启动就绪时间 / Cold start | ~28 ms |
 | 空闲内存占用 / Idle RSS | ~16 MB |
 | 20 并发流式峰值 / Peak under 20 concurrency | ~54 MB 内存，11 个 OS 线程 |
-| 首次加载传输体积 / Wire payload | 打开对话界面：brotli 174.52 kB（153.91 kB JS + 20.61 kB CSS），gzip 207.24 kB。brotli 副本在构建时预压缩，gzip 由服务器在发送时压缩，首屏预算按 gzip 计。按需加载的 gzip 传输体积：中文词典 21.18 kB，后台中文词典 39.91 kB，管理后台 185.56 kB JS + 16.15 kB CSS，终端 8.07 kB JS + 1.68 kB CSS，官网首页 4.33 kB JS + 3.96 kB CSS，访客落地页 3.31 kB JS + 0.66 kB CSS，账户菜单 1.73 kB JS + 0.80 kB CSS，文件夹管理 2.71 kB JS + 1.08 kB CSS，模型详情 1.68 kB JS + 0.55 kB CSS，公式渲染 4.37 kB JS，模型厂商标志 6.51 kB JS，第三方注册完善资料页 2.49 kB JS，图像实验室 5.86 kB JS。每个编入的插件另有一个独立分包，运行时安装的插件模块在启用后加载。 |
+| 首次加载传输体积 / Wire payload | 打开对话界面：brotli 174.78 kB（154.17 kB JS + 20.61 kB CSS），gzip 207.28 kB。brotli 副本在构建时预压缩，gzip 由服务器在发送时压缩，首屏预算按 gzip 计。按需加载的 gzip 传输体积：中文词典 21.47 kB，后台中文词典 40.37 kB，管理后台 185.72 kB JS + 15.89 kB CSS，终端 8.06 kB JS + 1.67 kB CSS，官网首页 4.34 kB JS + 3.92 kB CSS，访客落地页 3.32 kB JS + 0.66 kB CSS，账户菜单 1.72 kB JS + 0.81 kB CSS，文件夹管理 2.72 kB JS + 1.08 kB CSS，模型详情 1.68 kB JS + 0.55 kB CSS，公式渲染 4.38 kB JS，模型厂商标志 6.27 kB JS，第三方注册完善资料页 2.49 kB JS，图像实验室 5.87 kB JS。每个编入的插件另有一个独立分包，运行时安装的插件模块在启用后加载。 |
 | 后台常驻协程 / Background goroutines | 3 个（请求日志写入、10 分钟清理、备份调度） |
 | Go 直接依赖 / Direct Go dependencies | 4 个（SQLite 驱动、pgx、x/crypto、wazero——插件包的沙箱） |
 | 前端运行时依赖 / Frontend runtime dependencies | 4 个（`vue`、`vue-router`、`@vueuse/core`、`lucide-vue-next`） |

@@ -2,8 +2,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { currentModel, loadModels, models, modelsListed, selectModel, selectedID } from '../src/chat/useModels';
+import { chatModels, currentModel, loadModels, models, modelsListed, restorePreferences, selectModel, selectedID } from '../src/chat/useModels';
 import { forget } from '../src/stores/session';
+import { currentPreferences } from '../src/stores/session';
 import type { AvailableModel } from '../src/chat/useModels';
 
 // Being able to generate in the image lab and being able to hold a
@@ -29,6 +30,8 @@ function model(id: string, extra: Partial<AvailableModel> = {}): AvailableModel 
     supports_tools: false,
     supports_image_gen: false,
     supports_chat_image_gen: false,
+    supports_tts: false,
+    supports_asr: false,
     context_window: 0,
     max_output_tokens: 0,
     ...extra,
@@ -37,6 +40,26 @@ function model(id: string, extra: Partial<AvailableModel> = {}): AvailableModel 
 
 const PAINTER = model('painter', { supports_image_gen: true });
 const TALKER = model('talker');
+const SPEAKER = model('speaker', { supports_tts: true });
+const LISTENER = model('listener', { supports_asr: true });
+// An older server predates the audio flags; a model payload without them is a
+// chat model, not an audio one.
+const LEGACY_API_MODEL: AvailableModel = {
+  id: 'legacy',
+  display_name: 'Legacy',
+  description: '',
+  avatar: '',
+  supports_reasoning: false,
+  supports_images: false,
+  supports_vision: false,
+  supports_streaming: true,
+  supports_system_prompt: true,
+  supports_tools: false,
+  supports_image_gen: false,
+  supports_chat_image_gen: false,
+  context_window: 0,
+  max_output_tokens: 0,
+};
 
 function answerWith(list: AvailableModel[]): void {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ models: list }), {
@@ -83,6 +106,52 @@ describe('which models a conversation may use', () => {
     expect(selectedID.value).toBe('');
     // What the composer reads to decide whether it can send at all.
     expect(currentModel.value).toBeNull();
+  });
+
+  it('treats a model missing the optional audio capability fields as a chat model', async () => {
+    answerWith([LEGACY_API_MODEL, SPEAKER]);
+    await loadModels();
+
+    expect(chatModels.value.map((entry) => entry.id)).toEqual(['legacy']);
+    expect(selectedID.value).toBe('legacy');
+    expect(currentModel.value?.id).toBe('legacy');
+  });
+
+  it('keeps audio models in the catalogue but out of the chat picker', async () => {
+    answerWith([SPEAKER, TALKER, LISTENER, PAINTER]);
+    await loadModels();
+
+    // /api/models still carries them for API keys and the backoffice.
+    expect(models.value.map((entry) => entry.id)).toEqual(['speaker', 'talker', 'listener', 'painter']);
+    expect(chatModels.value.map((entry) => entry.id)).toEqual(['talker', 'painter']);
+    expect(selectedID.value).toBe('talker');
+    expect(currentModel.value?.id).toBe('talker');
+  });
+
+  it('leaves the picker empty rather than selecting an audio model when only audio models exist', async () => {
+    answerWith([SPEAKER, LISTENER]);
+    await loadModels();
+
+    expect(models.value.map((entry) => entry.id)).toEqual(['speaker', 'listener']);
+    expect(chatModels.value).toEqual([]);
+    expect(selectedID.value).toBe('');
+    expect(currentModel.value).toBeNull();
+  });
+
+  it('refuses to select an audio model outright', () => {
+    models.value = [SPEAKER, TALKER];
+    selectModel('speaker');
+    expect(selectedID.value).toBe('');
+    selectModel('talker');
+    expect(selectedID.value).toBe('talker');
+  });
+
+  it('falls back from a remembered audio model when a new conversation starts', () => {
+    models.value = [SPEAKER, TALKER, PAINTER];
+    currentPreferences.value = { default_model_id: 'speaker' };
+    restorePreferences(true);
+    expect(selectedID.value).toBe('talker');
+    currentPreferences.value = {};
   });
 });
 

@@ -26,6 +26,8 @@ export interface ModelForm {
   tools: boolean;
   imageGen: boolean;
   chatImageGen: boolean;
+  tts: boolean;
+  asr: boolean;
   emulateTools: boolean;
   contextWindow: number | null;
   maxOutput: number | null;
@@ -107,6 +109,8 @@ export function formFromModel(
     tools: source?.supports_tools ?? false,
     imageGen: source?.supports_image_gen ?? false,
     chatImageGen: source?.supports_chat_image_gen ?? false,
+    tts: source?.supports_tts ?? false,
+    asr: source?.supports_asr ?? false,
     emulateTools: source?.emulate_tools ?? false,
     contextWindow: source?.context_window ?? null,
     maxOutput: source?.max_output_tokens ?? null,
@@ -208,6 +212,8 @@ export function modelPayload(form: ModelForm, trimmedOverride: string): AdminMod
     supports_tools: form.tools,
     supports_image_gen: form.imageGen,
     supports_chat_image_gen: form.chatImageGen,
+    supports_tts: form.tts,
+    supports_asr: form.asr,
     emulate_tools: form.emulateTools,
     context_window: form.contextWindow ?? 0,
     max_output_tokens: form.maxOutput ?? 0,

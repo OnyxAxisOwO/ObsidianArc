@@ -56,6 +56,19 @@ type Checker struct {
 	Notify *notify.Store
 }
 
+// Probeable reports whether a synthetic chat probe can say anything about a
+// model. Audio models serve speech or transcription, not chat (the same rule
+// the chat picker uses to hide them), and a pure image model has no chat
+// endpoint. Sending either a chat "ping" fails for reasons that are not an
+// outage and would trigger auto-disable; a mixed image model still serves chat
+// and stays probeable.
+func Probeable(record model.Model) bool {
+	if record.SupportsTTS || record.SupportsASR {
+		return false
+	}
+	return !record.SupportsImageGen || record.SupportsChatImageGen
+}
+
 // ProviderResolver is the one thing the checker needs from the provider store:
 // a provider it can actually call, key and all. Named here rather than taking
 // the store itself so this package does not depend on the whole of that one.
@@ -112,9 +125,10 @@ func (c *Checker) Run(ctx context.Context, policy Policy) {
 		if !record.Enabled && !record.AutoDisabled {
 			continue
 		}
-		// Image-only models do not serve chat completions; sending a synthetic
-		// chat "ping" would falsely mark them down and trigger auto-disable.
-		if record.SupportsImageGen && !record.SupportsChatImageGen {
+		// Audio-only and image-only models do not serve chat completions;
+		// sending a synthetic chat "ping" would falsely mark them down and
+		// trigger auto-disable.
+		if !Probeable(record) {
 			continue
 		}
 

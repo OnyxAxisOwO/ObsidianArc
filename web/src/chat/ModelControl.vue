@@ -22,7 +22,7 @@ import { useLatestTimeout } from '@/composables/useLatestTimeout';
 import { IconChevron, IconChevronRight, IconInfo } from '@/icons';
 import { matchesSearch } from '@/lib/search';
 import {
-  currentModel, models, reasoning, selectModel, setReasoning, stopFor, stopsFor,
+  chatModels, currentModel, models, reasoning, selectModel, setReasoning, stopFor, stopsFor,
   type AvailableModel,
 } from './useModels';
 
@@ -268,7 +268,7 @@ const query = ref('');
 /** The row the keyboard is on, by its place in the filtered list. */
 const highlight = ref(0);
 
-const filtered = computed(() => models.value.filter(
+const filtered = computed(() => chatModels.value.filter(
   (entry) => matchesSearch(query.value, entry.display_name, entry.description ?? ''),
 ));
 
@@ -473,11 +473,11 @@ onBeforeUnmount(() => {
               >
             </div>
 
-            <div v-if="models.length" class="ai-pop-section">
+            <div v-if="chatModels.length" class="ai-pop-section">
               <span>{{ t('modelListLabel') }}</span>
               <span class="ai-pop-count">{{ String(filtered.length).padStart(2, '0') }}</span>
             </div>
-            <p v-if="!models.length" class="ai-pop-note">{{ t('modelsEmpty') }}</p>
+            <p v-if="!chatModels.length" class="ai-pop-note">{{ t('modelsEmpty') }}</p>
             <p v-else-if="!filtered.length" class="ai-pop-note">{{ t('modelSearchNone') }}</p>
             <!-- An overlay track rather than the system's scrollbar: where the
                  system draws one with a gutter, it took fifteen pixels off the
