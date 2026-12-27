@@ -47,6 +47,8 @@ export interface PricingQuote {
   tiers?: PricingQuoteTier[];
   /** Per-image base at group multiplier 1; absent when no image endpoint applies. */
   image_request_price?: number;
+  /** Per-request audio base at group multiplier 1; absent when no audio endpoint applies. */
+  audio_request_price?: number;
 }
 
 export interface PricingModel {
@@ -228,14 +230,19 @@ export function microsToUnits(micros: number): number {
   return micros / MICROS_PER_UNIT;
 }
 
-// Mirrors the image billing path: CalculateCost(empty, 1).Credits is already
-// rounded to whole micros for per_million quotes but keeps raw precision for
-// legacy weights, and the settlement scales that base by the group multiplier
-// before the one final conversion to micros.
-export function imagePriceMicros(baseRequest: number, multiplier: number, mode: PricingMode): number {
+// Mirrors the single-request settlement path shared by image and audio calls:
+// CalculateCost(empty, 1).Credits is already rounded to whole micros for
+// per_million quotes but keeps raw precision for legacy weights, and the
+// settlement scales that base by the group multiplier before the one final
+// conversion to micros.
+export function requestPriceMicros(baseRequest: number, multiplier: number, mode: PricingMode): number {
   const base = nonNegative(baseRequest);
-  const perImage = mode === 'per_million' ? unitsToMicros(base) / MICROS_PER_UNIT : base;
-  return unitsToMicros(perImage * normalizeMultiplier(multiplier));
+  const perRequest = mode === 'per_million' ? unitsToMicros(base) / MICROS_PER_UNIT : base;
+  return unitsToMicros(perRequest * normalizeMultiplier(multiplier));
+}
+
+export function imagePriceMicros(baseRequest: number, multiplier: number, mode: PricingMode): number {
+  return requestPriceMicros(baseRequest, multiplier, mode);
 }
 
 export function tierBoundLabel(tier: { upToTokens: number }, previousUpTo: number): string {
@@ -253,7 +260,7 @@ export function formatMultiplier(value: number): string {
   return `${String(Number(multiplier.toPrecision(6)))}x`;
 }
 
-export const CAPABILITY_FILTERS = ['reasoning', 'vision', 'tools', 'image'] as const;
+export const CAPABILITY_FILTERS = ['reasoning', 'vision', 'tools', 'image', 'speech', 'transcription'] as const;
 export type CapabilityFilter = (typeof CAPABILITY_FILTERS)[number];
 
 export function hasCapability(model: PricingModel, capability: CapabilityFilter): boolean {
@@ -262,6 +269,8 @@ export function hasCapability(model: PricingModel, capability: CapabilityFilter)
     case 'vision': return model.supports_vision;
     case 'tools': return model.supports_tools;
     case 'image': return model.supports_image_gen || model.supports_chat_image_gen;
+    case 'speech': return model.endpoints.includes('/v1/audio/speech');
+    case 'transcription': return model.endpoints.includes('/v1/audio/transcriptions');
   }
 }
 

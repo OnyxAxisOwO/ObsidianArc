@@ -24,6 +24,7 @@ import {
   imagePriceMicros,
   initialGroupName,
   microsToUnits,
+  requestPriceMicros,
   resolveRates,
   tierBoundLabel,
   type CapabilityFilter,
@@ -55,10 +56,19 @@ const CAPS: ReadonlyArray<{ id: CapabilityFilter; labelKey: StringKey }> = [
   { id: 'image', labelKey: 'pricingImages' },
 ];
 
+// Audio filters are derived from the endpoints the catalogue actually lists,
+// so a deployment without audio models shows no dead filter chips.
+const AUDIO_CAPS: ReadonlyArray<{ id: CapabilityFilter; labelKey: StringKey; endpoint: string }> = [
+  { id: 'speech', labelKey: 'pricingSpeech', endpoint: '/v1/audio/speech' },
+  { id: 'transcription', labelKey: 'pricingTranscription', endpoint: '/v1/audio/transcriptions' },
+];
+
 const BADGES: ReadonlyArray<{ endpoint: string; labelKey: StringKey }> = [
   { endpoint: '/v1/chat/completions', labelKey: 'pricingBadgeOpenAI' },
   { endpoint: '/v1/responses', labelKey: 'pricingBadgeResponses' },
   { endpoint: '/v1/messages', labelKey: 'pricingBadgeAnthropic' },
+  { endpoint: '/v1/audio/speech', labelKey: 'pricingSpeech' },
+  { endpoint: '/v1/audio/transcriptions', labelKey: 'pricingTranscription' },
   { endpoint: '/v1/images/generations', labelKey: 'pricingImages' },
 ];
 
@@ -77,6 +87,7 @@ interface Card {
   key: string;
   model: PricingModel;
   image: RateRow | null;
+  audio: RateRow | null;
   groups: RateGroup[];
   badges: StringKey[];
   tiered: boolean;
@@ -97,6 +108,13 @@ const groups = computed<PricingGroup[]>(() => {
 });
 const currentGroup = computed(() => square.value?.current_group ?? null);
 const multiplier = computed(() => groupMultiplier(groups.value, selectedGroup.value));
+const caps = computed<ReadonlyArray<{ id: CapabilityFilter; labelKey: StringKey }>>(() => {
+  const endpoints = new Set((square.value?.models ?? []).flatMap((model) => model.endpoints));
+  return [
+    ...CAPS,
+    ...AUDIO_CAPS.filter((cap) => endpoints.has(cap.endpoint)).map(({ id, labelKey }) => ({ id, labelKey })),
+  ];
+});
 const visible = computed(() => filterModelsByGroup(
   filterModels(square.value?.models ?? [], query.value, selectedCaps.value),
   selectedGroup.value,
@@ -172,6 +190,20 @@ function imageRequestRow(model: PricingModel, multiplier: number, mode: PricingM
   };
 }
 
+function hasAudioEndpoint(model: PricingModel): boolean {
+  return model.endpoints.includes('/v1/audio/speech') || model.endpoints.includes('/v1/audio/transcriptions');
+}
+
+function audioRequestRow(model: PricingModel, multiplier: number, mode: PricingMode): RateRow | null {
+  if (!hasAudioEndpoint(model)) return null;
+  const baseRequest = model.pricing.audio_request_price;
+  if (typeof baseRequest !== 'number' || !Number.isFinite(baseRequest)) return null;
+  return {
+    labelKey: 'pricingRequest',
+    value: formatPrice(microsToUnits(requestPriceMicros(baseRequest, multiplier, mode))),
+  };
+}
+
 function groupsFor(rates: ResolvedRates): RateGroup[] {
   if (rates.tiers.length === 0) {
     return [buildGroup('', rates, rates.mode, requestRow(rates.request))];
@@ -187,16 +219,20 @@ function groupsFor(rates: ResolvedRates): RateGroup[] {
 const cards = computed<Card[]>(() => visible.value.map((model, index) => {
   const resolved = resolveRates(model.pricing);
   const rates = applyGroupMultiplier(resolved, multiplier.value);
+  const audioCard = hasAudioEndpoint(model);
   return {
     // Usable rows are keyed by their copyable id; view-only rows have none, so
     // their display name and position keep them distinct without leaking an id.
     key: model.usable && model.api_name ? `api:${model.api_name}` : `row:${model.display_name}#${index}`,
     model,
     image: imageRequestRow(model, multiplier.value, rates.mode),
-    groups: groupsFor(rates),
+    audio: audioRequestRow(model, multiplier.value, rates.mode),
+    // Pure audio rows settle per request, so their token brackets and
+    // per-million unit label are not shown; valid image pricing stays.
+    groups: audioCard ? [] : groupsFor(rates),
     badges: BADGES.filter((badge) => model.endpoints.includes(badge.endpoint)).map((badge) => badge.labelKey),
-    tiered: rates.tiered,
-    progressive: rates.tiered && rates.tierMode === 'progressive',
+    tiered: audioCard ? false : rates.tiered,
+    progressive: audioCard ? false : rates.tiered && rates.tierMode === 'progressive',
     tierModeKey: tierModeKey(rates),
   };
 }));
@@ -322,7 +358,7 @@ onMounted(() => { void load(); });
           </div>
           <div class="oa-pricing-chips" role="group" :aria-label="t('pricingCapabilitiesLabel')">
             <button
-              v-for="cap in CAPS" :key="cap.id"
+              v-for="cap in caps" :key="cap.id"
               type="button" class="oa-pricing-chip" :class="{ active: selectedCaps.includes(cap.id) }"
               :aria-pressed="selectedCaps.includes(cap.id)" @click="toggleCapability(cap.id)"
             >{{ t(cap.labelKey) }}</button>
@@ -373,6 +409,12 @@ onMounted(() => { void load(); });
               <div class="oa-pricing-rate">
                 <dt>{{ t(card.image.labelKey) }}</dt>
                 <dd>{{ card.image.value }}</dd>
+              </div>
+            </dl>
+            <dl v-if="card.audio" class="oa-pricing-rates oa-pricing-request oa-pricing-audio">
+              <div class="oa-pricing-rate">
+                <dt>{{ t(card.audio.labelKey) }}</dt>
+                <dd>{{ card.audio.value }}</dd>
               </div>
             </dl>
             <div v-for="(group, index) in card.groups" :key="index" class="oa-pricing-rates-block">

@@ -80,6 +80,75 @@ const GROUPED: PricingResponse = {
   default_group: 'Default',
 };
 
+const AUDIO: PricingResponse = {
+  models: [
+    {
+      ...SQUARE.models[0]!, api_name: 'voice-tts', display_name: 'Voice TTS',
+      group_names: ['Default', 'Double'],
+      endpoints: ['/v1/audio/speech'],
+      pricing: {
+        mode: 'per_million', tiered: true, tier_mode: 'flat',
+        audio_request_price: 0.001668,
+        per_million: {
+          input_per_m: 1, output_per_m: 2, thinking_per_m: 2,
+          cache_read_per_m: 1, cache_write_per_m: 1, cache_write_1h_per_m: 1, request_price: 0.005,
+        },
+        tiers: [
+          {
+            up_to_tokens: 4096, input_price_per_m: 1, output_price_per_m: 2, thinking_price_per_m: 2,
+            cache_read_price_per_m: 1, cache_write_per_m: 1, cache_write_1h_per_m: 1, request_price: 0.005, multiplier: 1,
+          },
+          {
+            up_to_tokens: 0, input_price_per_m: 2, output_price_per_m: 4, thinking_price_per_m: 4,
+            cache_read_price_per_m: 2, cache_write_per_m: 2, cache_write_1h_per_m: 2, request_price: 0.02, multiplier: 4,
+          },
+        ],
+      },
+    },
+    {
+      ...SQUARE.models[0]!, api_name: 'voice-asr', display_name: 'Voice ASR',
+      group_names: ['Default', 'Double'],
+      endpoints: ['/v1/audio/transcriptions'],
+      pricing: {
+        mode: 'legacy', audio_request_price: 0.0016675,
+        legacy: { request: 0.01, input_per_1k: 0, output_per_1k: 0, reasoning_per_1k: 0 },
+      },
+    },
+    {
+      ...SQUARE.models[0]!, api_name: 'voice-both', display_name: 'Voice Both',
+      group_names: ['Default', 'Double'],
+      endpoints: ['/v1/audio/speech', '/v1/audio/transcriptions'],
+      pricing: {
+        mode: 'per_million', audio_request_price: 0,
+        per_million: {
+          input_per_m: 0, output_per_m: 0, thinking_per_m: 0,
+          cache_read_per_m: 0, cache_write_per_m: 0, cache_write_1h_per_m: 0, request_price: 0,
+        },
+      },
+    },
+    {
+      ...SQUARE.models[0]!, api_name: 'voice-image', display_name: 'Voice Image',
+      supports_image_gen: true,
+      group_names: ['Default', 'Double'],
+      endpoints: ['/v1/audio/speech', '/v1/images/generations', '/v1/images/edits'],
+      pricing: {
+        mode: 'per_million', audio_request_price: 0.5, image_request_price: 0.5,
+        per_million: {
+          input_per_m: 1, output_per_m: 2, thinking_per_m: 2,
+          cache_read_per_m: 1, cache_write_per_m: 1, cache_write_1h_per_m: 1, request_price: 0.5,
+        },
+      },
+    },
+    {
+      ...SQUARE.models[0]!, api_name: 'chat-stays', display_name: 'Chat Stays',
+      group_names: ['Default', 'Double'],
+      endpoints: ['/v1/chat/completions', '/v1/messages', '/v1/responses'],
+    },
+  ],
+  groups: [{ name: 'Default', billing_multiplier: 1 }, { name: 'Double', billing_multiplier: 2 }],
+  default_group: 'Double',
+};
+
 let app: App | undefined;
 let host: HTMLElement;
 let router: Router;
@@ -167,6 +236,17 @@ function imageRate(card: HTMLElement): string | null {
   const row = card.querySelector('.oa-pricing-image .oa-pricing-rate');
   if (!row) return null;
   return `${row.querySelector('dt')?.textContent?.trim()}=${row.querySelector('dd')?.textContent?.trim()}`;
+}
+
+function audioRate(card: HTMLElement): string | null {
+  const row = card.querySelector('.oa-pricing-audio .oa-pricing-rate');
+  if (!row) return null;
+  return `${row.querySelector('dt')?.textContent?.trim()}=${row.querySelector('dd')?.textContent?.trim()}`;
+}
+
+function badgesOf(card: HTMLElement): string[] {
+  return [...card.querySelectorAll('.oa-pricing-badges .oa-pricing-badge')]
+    .map((badge) => badge.textContent?.trim() ?? '');
 }
 
 function rateGroups(card: HTMLElement): Array<{ bound: string; rates: Record<string, string>; request: string | null }> {
@@ -543,6 +623,126 @@ describe('the model square page', () => {
     }
     expect(ratesOf(cardNamed('Chat Only Flag'))[t('pricingRequest')]).toBe('0.5');
     expect(ratesOf(cardNamed('Image Endpoint No Base'))[t('pricingRequest')]).toBe('0.25');
+  });
+
+  it('shows audio badges from real endpoints, keeps valid image endpoints, and omits chat endpoints', async () => {
+    await mountPricing(AUDIO);
+
+    const tts = cardNamed('Voice TTS');
+    expect(badgesOf(tts)).toContain(t('pricingSpeech'));
+    expect(badgesOf(tts)).not.toContain(t('pricingTranscription'));
+    expect(badgesOf(tts)).not.toContain(t('pricingBadgeOpenAI'));
+    expect(badgesOf(tts)).not.toContain(t('pricingBadgeResponses'));
+    expect(badgesOf(tts)).not.toContain(t('pricingBadgeAnthropic'));
+
+    const asr = cardNamed('Voice ASR');
+    expect(badgesOf(asr)).toContain(t('pricingTranscription'));
+    expect(badgesOf(asr)).not.toContain(t('pricingSpeech'));
+    expect(badgesOf(asr)).not.toContain(t('pricingBadgeOpenAI'));
+
+    const both = cardNamed('Voice Both');
+    expect(badgesOf(both)).toContain(t('pricingSpeech'));
+    expect(badgesOf(both)).toContain(t('pricingTranscription'));
+    expect(badgesOf(both)).not.toContain(t('pricingBadgeOpenAI'));
+
+    const hybrid = cardNamed('Voice Image');
+    expect(badgesOf(hybrid)).toContain(t('pricingSpeech'));
+    expect(badgesOf(hybrid)).toContain(t('pricingImages'));
+    expect(badgesOf(hybrid)).not.toContain(t('pricingBadgeOpenAI'));
+    expect(badgesOf(hybrid)).not.toContain(t('pricingBadgeAnthropic'));
+
+    const chat = cardNamed('Chat Stays');
+    expect(badgesOf(chat)).toContain(t('pricingBadgeOpenAI'));
+    expect(badgesOf(chat)).toContain(t('pricingBadgeAnthropic'));
+    expect(badgesOf(chat)).not.toContain(t('pricingSpeech'));
+    expect(badgesOf(chat)).not.toContain(t('pricingTranscription'));
+  });
+
+  it('shows one settled per-request audio price without token rates or per-million units', async () => {
+    await mountPricing(AUDIO);
+
+    const tts = cardNamed('Voice TTS');
+    expect(audioRate(tts)).toBe(`${t('pricingRequest')}=0.003336`);
+    expect(ratesOf(tts)).toEqual({ [t('pricingRequest')]: '0.003336' });
+    expect(tts.querySelector('.oa-pricing-unit')).toBeNull();
+    expect(tts.querySelectorAll('.oa-pricing-rates-block')).toHaveLength(0);
+    expect(badgesOf(tts)).not.toContain(t('pricingTiered'));
+    expect(tts.textContent).not.toContain(t('pricingPerM'));
+
+    const asr = cardNamed('Voice ASR');
+    expect(audioRate(asr)).toBe(`${t('pricingRequest')}=0.003335`);
+    expect(ratesOf(asr)).toEqual({ [t('pricingRequest')]: '0.003335' });
+    expect(asr.querySelector('.oa-pricing-unit')).toBeNull();
+
+    const both = cardNamed('Voice Both');
+    expect(audioRate(both)).toBe(`${t('pricingRequest')}=0`);
+    expect(ratesOf(both)).toEqual({ [t('pricingRequest')]: '0' });
+    expect(both.querySelector('.oa-pricing-unit')).toBeNull();
+
+    const hybrid = cardNamed('Voice Image');
+    expect(imageRate(hybrid)).toBe(`${t('pricingPerImage')}=1`);
+    expect(audioRate(hybrid)).toBe(`${t('pricingRequest')}=1`);
+    expect(hybrid.querySelector('.oa-pricing-unit')).toBeNull();
+    expect(hybrid.querySelectorAll('.oa-pricing-rates-block')).toHaveLength(0);
+
+    // Ordinary chat rows keep their token rows and per-million label.
+    const chat = cardNamed('Chat Stays');
+    expect(ratesOf(chat).Input).toBe('8');
+    expect(chat.querySelector('.oa-pricing-unit')).not.toBeNull();
+  });
+
+  it('offers audio filters only for the audio endpoints present in the catalogue', async () => {
+    await mountPricing(AUDIO);
+
+    const speechChip = chipNamed(t('pricingSpeech'));
+    const transcriptionChip = chipNamed(t('pricingTranscription'));
+    speechChip.click();
+    await nextTick();
+    expect(cards().map((card) => card.querySelector('.oa-pricing-card-name')?.textContent)).toEqual([
+      'Voice TTS', 'Voice Both', 'Voice Image',
+    ]);
+    speechChip.click();
+    await nextTick();
+    expect(cards()).toHaveLength(5);
+
+    transcriptionChip.click();
+    await nextTick();
+    expect(cards().map((card) => card.querySelector('.oa-pricing-card-name')?.textContent)).toEqual([
+      'Voice ASR', 'Voice Both',
+    ]);
+  });
+
+  it('omits audio filters when the catalogue has no audio endpoints', async () => {
+    await mountPricing();
+    expect(() => chipNamed(t('pricingSpeech'))).toThrow();
+    expect(() => chipNamed(t('pricingTranscription'))).toThrow();
+    expect(host.querySelectorAll('.oa-pricing-chips').item(1)?.querySelectorAll('.oa-pricing-chip')).toHaveLength(4);
+  });
+
+  it('shows only the audio filter whose endpoint is present', async () => {
+    await mountPricing({
+      ...SQUARE,
+      models: [{
+        ...SQUARE.models[0]!,
+        endpoints: ['/v1/audio/speech'],
+        pricing: { ...SQUARE.models[0]!.pricing, audio_request_price: 0 },
+      }],
+    });
+    expect(chipNamed(t('pricingSpeech'))).toBeTruthy();
+    expect(() => chipNamed(t('pricingTranscription'))).toThrow();
+  });
+
+  it('translates audio badges and filters in both interface languages', async () => {
+    await mountPricing(AUDIO);
+    expect(cardNamed('Voice TTS').textContent).toContain('Speech');
+    expect(chipNamed('Speech')).toBeTruthy();
+    await changeLanguage('zh');
+    await nextTick();
+    expect(cardNamed('Voice TTS').textContent).toContain('语音合成');
+    expect(cardNamed('Voice ASR').textContent).toContain('语音转文字');
+    expect(chipNamed('语音合成')).toBeTruthy();
+    expect(chipNamed('语音转文字')).toBeTruthy();
+    await changeLanguage('en');
   });
 
   it('gives view-only rows no copyable id or button and keeps duplicate display names distinct', async () => {

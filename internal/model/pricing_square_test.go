@@ -13,6 +13,17 @@ import (
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/provider"
 )
 
+// simulatedAudioCapabilities stands in for #73's optional Capabilities method
+// so this branch can exercise the audio endpoints and quote without its fields.
+type simulatedAudioCapabilities struct {
+	speech        bool
+	transcription bool
+}
+
+func (s simulatedAudioCapabilities) AudioCapabilities() (speech, transcription bool) {
+	return s.speech, s.transcription
+}
+
 func TestPricingQuotePerMillionResolvesInheritedRatesAndMultipliers(t *testing.T) {
 	model := Model{
 		Pricing: Pricing{
@@ -506,6 +517,229 @@ func TestSquareEndpointsFollowCapabilitiesAndEffectiveProviderKind(t *testing.T)
 		ProviderKind: adapter.KindAnthropic, Capabilities: Capabilities{SupportsImageGen: true},
 	}, adapter.KindAnthropic); !reflect.DeepEqual(got, wantChat) {
 		t.Fatalf("anthropic image endpoints = %v, want only chat endpoints %v", got, wantChat)
+	}
+}
+
+func TestSquareAudioEndpointsFollowOptionalCapabilitiesAndOpenAIProvider(t *testing.T) {
+	tts := simulatedAudioCapabilities{speech: true}
+	asr := simulatedAudioCapabilities{transcription: true}
+	both := simulatedAudioCapabilities{speech: true, transcription: true}
+	none := simulatedAudioCapabilities{}
+	wantChat := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
+
+	plain := Model{ProviderKind: adapter.KindOpenAI}
+	if got := squareEndpointsFor(plain, adapter.KindOpenAI, tts); !reflect.DeepEqual(got, []string{"/v1/audio/speech"}) {
+		t.Fatalf("tts endpoints = %v, want speech only", got)
+	}
+	if got := squareEndpointsFor(plain, adapter.KindOpenAI, asr); !reflect.DeepEqual(got, []string{"/v1/audio/transcriptions"}) {
+		t.Fatalf("asr endpoints = %v, want transcriptions only", got)
+	}
+	if got := squareEndpointsFor(plain, adapter.KindOpenAI, both); !reflect.DeepEqual(got, []string{"/v1/audio/speech", "/v1/audio/transcriptions"}) {
+		t.Fatalf("both audio endpoints = %v, want speech and transcriptions", got)
+	}
+	// Without the optional interface (or with both flags false) the ordinary
+	// chat endpoints stay untouched.
+	if got := squareEndpointsFor(plain, adapter.KindOpenAI, none); !reflect.DeepEqual(got, wantChat) {
+		t.Fatalf("no-audio endpoints = %v, want %v", got, wantChat)
+	}
+	if got := squareEndpointsFor(plain, adapter.KindOpenAI, nil); !reflect.DeepEqual(got, wantChat) {
+		t.Fatalf("nil-audio endpoints = %v, want %v", got, wantChat)
+	}
+
+	// Audio-marked rows leave the chat picker, so the square must not
+	// advertise chat endpoints for them; a valid image endpoint stays.
+	withImage := Model{ProviderKind: adapter.KindOpenAI, Capabilities: Capabilities{SupportsImageGen: true}}
+	wantHybrid := []string{"/v1/audio/speech", "/v1/images/generations", "/v1/images/edits"}
+	if got := squareEndpointsFor(withImage, adapter.KindOpenAI, tts); !reflect.DeepEqual(got, wantHybrid) {
+		t.Fatalf("audio image endpoints = %v, want %v", got, wantHybrid)
+	}
+	// Audio is served by the OpenAI adapter only: a valid non-OpenAI route
+	// lists neither audio nor chat endpoints for an audio-marked row.
+	if got := squareEndpointsFor(plain, adapter.KindAnthropic, both); got == nil || len(got) != 0 {
+		t.Fatalf("anthropic audio endpoints = %#v, want an empty slice", got)
+	}
+	// A route target that is missing or disabled stays uncallable even when
+	// the row carries audio capabilities.
+	broken := Model{ProviderKind: adapter.KindOpenAI, RouteToID: "missing"}
+	if got := squareEndpointsFor(broken, "", both); got == nil || len(got) != 0 {
+		t.Fatalf("broken route audio endpoints = %#v, want an empty slice", got)
+	}
+	// A route to an OpenAI target is effective for audio endpoints.
+	routed := Model{ProviderKind: adapter.KindAnthropic, RouteToID: "target"}
+	if got := squareEndpointsFor(routed, adapter.KindOpenAI, asr); !reflect.DeepEqual(got, []string{"/v1/audio/transcriptions"}) {
+		t.Fatalf("routed audio endpoints = %v, want transcriptions only", got)
+	}
+}
+
+func TestSquareAudioRequestPriceUsesEmptyUsageFirstTierSettlement(t *testing.T) {
+	tts := simulatedAudioCapabilities{speech: true}
+	tiered := Model{ProviderKind: adapter.KindOpenAI, Pricing: Pricing{
+		PricingMode: PricingPerMillion, RequestPrice: 0.005, PriceMultiplier: 0.3335,
+		PricingTierMode: TierModeFlat,
+		PricingTiers: []PricingTier{
+			{UpToTokens: 4096, InputPricePerM: 1, OutputPricePerM: 2, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1, Multiplier: 2},
+			{UpToTokens: 0, InputPricePerM: 2, OutputPricePerM: 4, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1, Multiplier: 4},
+		},
+	}}
+	cases := []struct {
+		name       string
+		model      Model
+		caps       simulatedAudioCapabilities
+		group      float64
+		wantMicros int64
+	}{
+		{
+			name:       "per-million rounded at 1x then scaled",
+			model:      Model{ProviderKind: adapter.KindOpenAI, Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.005, PriceMultiplier: 0.3335}},
+			caps:       tts,
+			group:      2,
+			wantMicros: 3336,
+		},
+		{
+			name:       "per-million settles to free",
+			model:      Model{ProviderKind: adapter.KindOpenAI, Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.000001, PriceMultiplier: 0.4}},
+			caps:       tts,
+			group:      2,
+			wantMicros: 0,
+		},
+		{
+			name:       "per-million settles to two micros",
+			model:      Model{ProviderKind: adapter.KindOpenAI, Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.000001, PriceMultiplier: 0.6}},
+			caps:       tts,
+			group:      2,
+			wantMicros: 2,
+		},
+		{
+			name:       "legacy keeps raw precision until one settlement rounding",
+			model:      Model{ProviderKind: adapter.KindOpenAI, Weights: Weights{Request: 0.005}, Pricing: Pricing{PricingMode: PricingLegacy, PriceMultiplier: 0.3335}},
+			caps:       tts,
+			group:      2,
+			wantMicros: 3335,
+		},
+		{
+			name:       "legacy tiny settles once",
+			model:      Model{ProviderKind: adapter.KindOpenAI, Weights: Weights{Request: 0.000001}, Pricing: Pricing{PricingMode: PricingLegacy, PriceMultiplier: 0.6}},
+			caps:       tts,
+			group:      2,
+			wantMicros: 1,
+		},
+		{
+			name:       "explicit free audio",
+			model:      Model{ProviderKind: adapter.KindOpenAI, Pricing: Pricing{PricingMode: PricingPerMillion}},
+			caps:       tts,
+			group:      2,
+			wantMicros: 0,
+		},
+		{
+			name:       "empty usage takes the first tier multiplier",
+			model:      tiered,
+			caps:       tts,
+			group:      2,
+			wantMicros: 6670,
+		},
+		{
+			name:       "transcription only uses the same base",
+			model:      Model{ProviderKind: adapter.KindOpenAI, Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.005, PriceMultiplier: 0.3335}},
+			caps:       simulatedAudioCapabilities{transcription: true},
+			group:      2,
+			wantMicros: 3336,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			quote := quotePricingFor(tc.model, tc.caps)
+			if quote.AudioRequestPrice == nil {
+				t.Fatalf("quote = %+v, want an audio request base", quote)
+			}
+			wantBase := tc.model.CalculateCost(adapter.Usage{}, 1).Credits
+			if *quote.AudioRequestPrice != wantBase {
+				t.Fatalf("audio base = %v, want CalculateCost(empty, 1).Credits = %v", *quote.AudioRequestPrice, wantBase)
+			}
+			if got := UnitsToMicros(*quote.AudioRequestPrice * tc.group); got != tc.wantMicros {
+				t.Fatalf("audio settlement = %d micros, want %d", got, tc.wantMicros)
+			}
+		})
+	}
+
+	// Ordinary chat and image quotes keep no audio base.
+	chatQuote := quotePricingFor(Model{Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.5}}, simulatedAudioCapabilities{})
+	if chatQuote.AudioRequestPrice != nil {
+		t.Fatalf("non-audio quote = %+v, want no audio base", chatQuote)
+	}
+	if nilQuote := quotePricingFor(Model{Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.5}}, nil); nilQuote.AudioRequestPrice != nil {
+		t.Fatalf("nil-capability quote = %+v, want no audio base", nilQuote)
+	}
+}
+
+func TestSquareModelAudioQuoteFollowsEffectiveAudioEndpoints(t *testing.T) {
+	base := Model{
+		ID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", ModelID: "vendor/voice", DisplayName: "Voice", Usable: true,
+		ProviderKind: adapter.KindOpenAI,
+		Pricing:      Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.005, PriceMultiplier: 0.3335},
+	}
+	tts := simulatedAudioCapabilities{speech: true}
+	withAudio := toSquareModelFor(base, 1, adapter.KindOpenAI, []string{"Default"}, tts)
+	if !reflect.DeepEqual(withAudio.Endpoints, []string{"/v1/audio/speech"}) {
+		t.Fatalf("audio endpoints = %v, want speech only", withAudio.Endpoints)
+	}
+	wantBase := base.CalculateCost(adapter.Usage{}, 1).Credits
+	if withAudio.Pricing.AudioRequestPrice == nil || *withAudio.Pricing.AudioRequestPrice != wantBase {
+		t.Fatalf("audio quote = %+v, want CalculateCost(empty, 1).Credits = %v", withAudio.Pricing, wantBase)
+	}
+	// The raw chat quote and image semantics are left alone.
+	if withAudio.Pricing.PerMillion == nil || math.Abs(withAudio.Pricing.PerMillion.RequestPrice-0.005*0.3335) > 1e-15 {
+		t.Fatalf("chat quote = %+v, want raw chat request price", withAudio.Pricing.PerMillion)
+	}
+	if withAudio.Pricing.ImageRequestPrice != nil {
+		t.Fatalf("plain audio image quote = %v, want omitted", *withAudio.Pricing.ImageRequestPrice)
+	}
+
+	// Same audio-marked row behind Anthropic: no audio endpoints, no audio
+	// quote, no chat endpoints, and no image endpoints either.
+	withoutAudio := toSquareModelFor(base, 1, adapter.KindAnthropic, []string{"Default"}, tts)
+	if len(withoutAudio.Endpoints) != 0 {
+		t.Fatalf("anthropic audio endpoints = %v, want none", withoutAudio.Endpoints)
+	}
+	if withoutAudio.Pricing.AudioRequestPrice != nil {
+		t.Fatalf("anthropic audio quote = %v, want omitted", *withoutAudio.Pricing.AudioRequestPrice)
+	}
+	payload, err := json.Marshal(withoutAudio.Pricing)
+	if err != nil {
+		t.Fatalf("marshal quote: %v", err)
+	}
+	if strings.Contains(string(payload), "audio_request_price") {
+		t.Fatalf("quote JSON = %s, want audio_request_price omitted", payload)
+	}
+
+	// Audio and image capabilities on one OpenAI row keep both endpoints and
+	// both per-request bases, still without chat endpoints.
+	hybrid := base
+	hybrid.Capabilities.SupportsImageGen = true
+	hybridEntry := toSquareModelFor(hybrid, 1, adapter.KindOpenAI, nil, tts)
+	wantHybrid := []string{"/v1/audio/speech", "/v1/images/generations", "/v1/images/edits"}
+	if !reflect.DeepEqual(hybridEntry.Endpoints, wantHybrid) {
+		t.Fatalf("hybrid endpoints = %v, want %v", hybridEntry.Endpoints, wantHybrid)
+	}
+	if hybridEntry.Pricing.ImageRequestPrice == nil || *hybridEntry.Pricing.ImageRequestPrice != wantBase {
+		t.Fatalf("hybrid image quote = %+v, want %v", hybridEntry.Pricing.ImageRequestPrice, wantBase)
+	}
+	if hybridEntry.Pricing.AudioRequestPrice == nil || *hybridEntry.Pricing.AudioRequestPrice != wantBase {
+		t.Fatalf("hybrid audio quote = %+v, want %v", hybridEntry.Pricing.AudioRequestPrice, wantBase)
+	}
+
+	// An explicit free audio price stays present in the response as 0.
+	free := base
+	free.Pricing.RequestPrice = 0
+	freeEntry := toSquareModelFor(free, 1, adapter.KindOpenAI, nil, tts)
+	if freeEntry.Pricing.AudioRequestPrice == nil || *freeEntry.Pricing.AudioRequestPrice != 0 {
+		t.Fatalf("free audio quote = %+v, want explicit 0", freeEntry.Pricing.AudioRequestPrice)
+	}
+	payload, err = json.Marshal(freeEntry.Pricing)
+	if err != nil {
+		t.Fatalf("marshal free quote: %v", err)
+	}
+	if !strings.Contains(string(payload), `"audio_request_price":0`) {
+		t.Fatalf("free quote JSON = %s, want explicit audio_request_price 0", payload)
 	}
 }
 

@@ -1234,6 +1234,8 @@ export const zh: Record<CoreKey, string> = {
   pricingVision: '视觉',
   pricingTools: '工具',
   pricingImages: '图像生成',
+  pricingSpeech: '语音合成',
+  pricingTranscription: '语音转文字',
   pricingInput: '输入',
   pricingOutput: '输出',
   pricingThinking: '思考',

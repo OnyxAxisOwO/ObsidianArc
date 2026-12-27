@@ -1252,6 +1252,8 @@ const en = {
   pricingVision: 'Vision',
   pricingTools: 'Tools',
   pricingImages: 'Images',
+  pricingSpeech: 'Speech',
+  pricingTranscription: 'Transcription',
   pricingInput: 'Input',
   pricingOutput: 'Output',
   pricingThinking: 'Thinking',

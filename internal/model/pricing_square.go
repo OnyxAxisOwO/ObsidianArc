@@ -75,6 +75,12 @@ type PricingQuote struct {
 	// micros for per_million rates and unrounded for legacy weights. Nil means
 	// the model has no effective image endpoint; a non-nil 0 means a free image.
 	ImageRequestPrice *float64 `json:"image_request_price,omitempty"`
+	// AudioRequestPrice is the per-request base at group multiplier 1 as
+	// audio billing settles it: CalculateCost(empty, 1).Credits, already
+	// rounded to micros for per_million rates and unrounded for legacy weights.
+	// Nil means the model has no effective audio endpoint; a non-nil 0 means
+	// free audio.
+	AudioRequestPrice *float64 `json:"audio_request_price,omitempty"`
 }
 
 // PricingQuoteTier is one resolved context bracket, effective at a group
@@ -264,9 +270,17 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 }
 
 func toSquareModel(record Model, claims int, providerKind adapter.Kind, groupNames []string) SquareModel {
-	pricing := quotePricing(record)
+	return toSquareModelFor(record, claims, providerKind, groupNames, record.Capabilities)
+}
+
+func toSquareModelFor(record Model, claims int, providerKind adapter.Kind, groupNames []string, caps any) SquareModel {
+	pricing := quotePricingFor(record, caps)
 	if pricing.ImageRequestPrice != nil && !supportsImageEndpoint(record, providerKind) {
 		pricing.ImageRequestPrice = nil
+	}
+	speech, transcription := audioCapabilitiesOf(caps)
+	if pricing.AudioRequestPrice != nil && !supportsAudioEndpoint(providerKind, speech, transcription) {
+		pricing.AudioRequestPrice = nil
 	}
 	out := SquareModel{
 		DisplayName:  record.DisplayName,
@@ -274,7 +288,7 @@ func toSquareModel(record Model, claims int, providerKind adapter.Kind, groupNam
 		Avatar:       record.Avatar,
 		Usable:       record.Usable,
 		Capabilities: record.Capabilities,
-		Endpoints:    squareEndpoints(record, providerKind),
+		Endpoints:    squareEndpointsFor(record, providerKind, caps),
 		Pricing:      pricing,
 		GroupNames:   groupNames,
 	}
@@ -352,11 +366,51 @@ func effectiveProviderKind(record Model, targetKinds map[string]adapter.Kind) ad
 // advertise endpoints that can only fail. providerKind is the effective kind
 // (the route target's when routed), and SupportsImageGen stays the listed
 // row's, matching what compat/images.go checks at runtime.
+//
+// Audio capabilities are probed through the optional audioCapabilitySource
+// interface (see AudioCapabilities). Audio-marked rows are hidden from the
+// chat picker, so they advertise no chat endpoints; their audio endpoints
+// appear only for the effective OpenAI adapter that serves /v1/audio/*, while
+// valid image endpoints stay when the row is image-capable too.
 func squareEndpoints(m Model, providerKind adapter.Kind) []string {
+	return squareEndpointsFor(m, providerKind, m.Capabilities)
+}
+
+// audioCapabilitySource is the optional audio capability probe. The square
+// consumes audio through this interface rather than naming capability fields,
+// so a branch without audio support still compiles and advertises chat rows.
+type audioCapabilitySource interface {
+	AudioCapabilities() (speech, transcription bool)
+}
+
+func audioCapabilitiesOf(caps any) (speech, transcription bool) {
+	if source, ok := caps.(audioCapabilitySource); ok {
+		return source.AudioCapabilities()
+	}
+	return false, false
+}
+
+func supportsAudioEndpoint(providerKind adapter.Kind, speech, transcription bool) bool {
+	return providerKind == adapter.KindOpenAI && (speech || transcription)
+}
+
+func squareEndpointsFor(m Model, providerKind adapter.Kind, caps any) []string {
 	if m.RouteToID != "" && providerKind == "" {
 		return []string{}
 	}
-	out := []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"}
+	speech, transcription := audioCapabilitiesOf(caps)
+	out := make([]string, 0, 5)
+	if !speech && !transcription {
+		out = append(out, "/v1/chat/completions", "/v1/messages", "/v1/responses")
+	}
+	if providerKind == adapter.KindOpenAI {
+		if speech {
+			out = append(out, "/v1/audio/speech")
+		}
+		if transcription {
+			out = append(out, "/v1/audio/transcriptions")
+		}
+	}
 	if supportsImageEndpoint(m, providerKind) {
 		out = append(out, "/v1/images/generations", "/v1/images/edits")
 	}
@@ -368,6 +422,10 @@ func supportsImageEndpoint(m Model, providerKind adapter.Kind) bool {
 }
 
 func quotePricing(m Model) PricingQuote {
+	return quotePricingFor(m, m.Capabilities)
+}
+
+func quotePricingFor(m Model, caps any) PricingQuote {
 	modelMult := m.effectiveMultiplier(1)
 	var imageRequestPrice *float64
 	if m.SupportsImageGen {
@@ -377,10 +435,19 @@ func quotePricing(m Model) PricingQuote {
 		base := m.CalculateCost(adapter.Usage{}, 1).Credits
 		imageRequestPrice = &base
 	}
+	var audioRequestPrice *float64
+	if speech, transcription := audioCapabilitiesOf(caps); speech || transcription {
+		// Audio calls settle CalculateCost(empty, 1).Credits times the group
+		// multiplier, like an image; keep it separate from the raw chat
+		// request price.
+		base := m.CalculateCost(adapter.Usage{}, 1).Credits
+		audioRequestPrice = &base
+	}
 	if m.PricingMode != PricingPerMillion {
 		return PricingQuote{
 			Mode:              PricingLegacy,
 			ImageRequestPrice: imageRequestPrice,
+			AudioRequestPrice: audioRequestPrice,
 			Legacy: &PricingQuoteLegacy{
 				Request:        m.Request * modelMult,
 				InputPer1k:     m.InputToken * modelMult,
@@ -392,7 +459,7 @@ func quotePricing(m Model) PricingQuote {
 
 	rates := m.Pricing.baseRates()
 	tiers := sortPricingTiers(m.Pricing.PricingTiers)
-	quote := PricingQuote{Mode: PricingPerMillion, ImageRequestPrice: imageRequestPrice}
+	quote := PricingQuote{Mode: PricingPerMillion, ImageRequestPrice: imageRequestPrice, AudioRequestPrice: audioRequestPrice}
 	if len(tiers) > 0 {
 		quote.Tiered = true
 		quote.TierMode = m.PricingTierMode

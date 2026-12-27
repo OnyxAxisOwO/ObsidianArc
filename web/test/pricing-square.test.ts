@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CAPABILITY_FILTERS,
   applyGroupMultiplier,
   filterModels,
   filterModelsByGroup,
@@ -9,6 +10,7 @@ import {
   imagePriceMicros,
   initialGroupName,
   normalizeMultiplier,
+  requestPriceMicros,
   resolveRates,
   tierBoundLabel,
   type PricingModel,
@@ -216,6 +218,16 @@ describe('group multipliers', () => {
     expect(imagePriceMicros(0, 2, 'per_million')).toBe(0);
   });
 
+  it('settles an audio per-request price with the same micro rounding as an image', () => {
+    // per_million bases arrive from CalculateCost(empty, 1) already rounded to
+    // micros; legacy bases keep raw precision until the group multiplier.
+    expect(requestPriceMicros(0.001668, 2, 'per_million')).toBe(3336);
+    expect(requestPriceMicros(0.0016675, 2, 'legacy')).toBe(3335);
+    expect(requestPriceMicros(0, 2, 'per_million')).toBe(0);
+    expect(requestPriceMicros(0, 2, 'legacy')).toBe(0);
+    expect(requestPriceMicros(0.0000006, 2, 'per_million')).toBe(2);
+  });
+
   it('keeps a tiny chat request fee raw before the group multiplier', () => {
     const rates = resolveRates({
       mode: 'per_million',
@@ -290,5 +302,19 @@ describe('filterModels', () => {
     expect(filterModels(models, '', ['reasoning', 'tools']).map((entry) => entry.api_name)).toEqual(['alpha-chat']);
     expect(filterModels(models, '', ['reasoning', 'vision'])).toEqual([]);
     expect(filterModels(models, 'painter', ['image']).map((entry) => entry.api_name)).toEqual(['painter', 'chat-painter']);
+  });
+
+  it('filters audio models by their real audio endpoints', () => {
+    const audio = [
+      model({ api_name: 'tts', display_name: 'TTS', endpoints: ['/v1/audio/speech'] }),
+      model({ api_name: 'asr', display_name: 'ASR', endpoints: ['/v1/audio/transcriptions'] }),
+      model({ api_name: 'both', display_name: 'Both', endpoints: ['/v1/audio/speech', '/v1/audio/transcriptions'] }),
+      model({ api_name: 'chat', display_name: 'Chat', endpoints: ['/v1/chat/completions', '/v1/messages', '/v1/responses'] }),
+    ];
+    expect(CAPABILITY_FILTERS).toEqual(expect.arrayContaining(['speech', 'transcription']));
+    expect(filterModels(audio, '', ['speech']).map((entry) => entry.api_name)).toEqual(['tts', 'both']);
+    expect(filterModels(audio, '', ['transcription']).map((entry) => entry.api_name)).toEqual(['asr', 'both']);
+    expect(filterModels(audio, '', ['speech', 'transcription']).map((entry) => entry.api_name)).toEqual(['both']);
+    expect(filterModels(audio, '', ['speech']).map((entry) => entry.api_name)).not.toContain('chat');
   });
 });
