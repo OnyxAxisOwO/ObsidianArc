@@ -816,3 +816,199 @@ func TestAudioAcceptsIdentityContentEncoding(t *testing.T) {
 		}
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+type failingReadCloser struct {
+	err    error
+	closed bool
+}
+
+func (r *failingReadCloser) Read([]byte) (int, error) { return 0, r.err }
+
+func (r *failingReadCloser) Close() error {
+	r.closed = true
+	return nil
+}
+
+// An empty TTS answer must be refused before the caller can commit a 200 and
+// bill for audio that never existed. Both an explicit zero length and a
+// chunked response that ends before its first byte are empty.
+func TestSpeechEmptyResponsesAreRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		chunked bool
+	}{
+		{"zero content length", false},
+		{"chunked immediate EOF", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "audio/mpeg")
+				if !tc.chunked {
+					w.Header().Set("Content-Length", "0")
+				}
+				w.WriteHeader(http.StatusOK)
+				if tc.chunked {
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+				}
+			}))
+			defer server.Close()
+
+			reg := testRegistry()
+			res, err := reg.Speech(context.Background(), Provider{
+				Kind: KindOpenAI, BaseURL: server.URL, APIKey: "sk-provider",
+			}, SpeechRequest{Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)}})
+			if err == nil {
+				_ = res.Body.Close()
+				t.Fatalf("Speech accepted an empty audio answer (Content-Type %q)", res.ContentType)
+			}
+			var upstream *Error
+			if !errors.As(err, &upstream) || upstream.Kind != ErrorUpstream {
+				t.Fatalf("Speech err = %v, want ErrorUpstream for an empty audio answer", err)
+			}
+			if upstream.Status != http.StatusOK {
+				t.Errorf("Status = %d, want 200", upstream.Status)
+			}
+		})
+	}
+}
+
+// A failure reading the first byte is an upstream failure, not a successful
+// empty answer, and the provider body is closed.
+func TestSpeechFirstReadFailureIsClassifiedAndClosesBody(t *testing.T) {
+	body := &failingReadCloser{err: errors.New("provider connection reset")}
+	reg := testRegistry()
+	reg.client = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{
+			Status:     "200 OK",
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"audio/mpeg"}},
+			Body:       body,
+			Request:    request,
+		}, nil
+	})}
+
+	res, err := reg.Speech(context.Background(), Provider{
+		Kind: KindOpenAI, BaseURL: "https://provider.example",
+	}, SpeechRequest{Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)}})
+	if err == nil {
+		_ = res.Body.Close()
+		t.Fatalf("Speech accepted a response whose first read failed")
+	}
+	var upstream *Error
+	if !errors.As(err, &upstream) || upstream.Kind != ErrorUpstream {
+		t.Fatalf("Speech err = %v, want ErrorUpstream", err)
+	}
+	if !body.closed {
+		t.Error("first-read failure did not close the provider body")
+	}
+}
+
+// The peeked byte is delivered unchanged and closing the returned stream still
+// closes the provider's original body.
+func TestSpeechDeliversOneByteAndKeepsOriginalClose(t *testing.T) {
+	payload := []byte{0xff}
+	body := &trackingReadCloser{Reader: bytes.NewReader(payload)}
+	reg := testRegistry()
+	reg.client = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{
+			Status:     "200 OK",
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"audio/mpeg"}},
+			Body:       body,
+			Request:    request,
+		}, nil
+	})}
+
+	res, err := reg.Speech(context.Background(), Provider{
+		Kind: KindOpenAI, BaseURL: "https://provider.example",
+	}, SpeechRequest{Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)}})
+	if err != nil {
+		t.Fatalf("Speech: %v", err)
+	}
+	got, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Errorf("body = %q, want the single byte %q", got, payload)
+	}
+	if body.closed {
+		t.Error("provider body closed before the caller finished reading")
+	}
+	if err := res.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !body.closed {
+		t.Error("closing the delivered body did not close the provider body")
+	}
+}
+
+// A normal chunked stream keeps its first byte and every later chunk intact.
+func TestSpeechStreamsChunkedAudio(t *testing.T) {
+	chunks := []string{"\xff", "\xfb", "rest-of-audio"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		for _, chunk := range chunks {
+			_, _ = io.WriteString(w, chunk)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer server.Close()
+
+	reg := testRegistry()
+	res, err := reg.Speech(context.Background(), Provider{
+		Kind: KindOpenAI, BaseURL: server.URL,
+	}, SpeechRequest{Model: "tts", Fields: map[string]json.RawMessage{"input": json.RawMessage(`"hi"`)}})
+	if err != nil {
+		t.Fatalf("Speech: %v", err)
+	}
+	defer res.Body.Close()
+	got, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Join(chunks, ""); string(got) != want {
+		t.Errorf("body = %q, want %q", got, want)
+	}
+}
+
+// The non-empty rule belongs to speech only: a silent transcription may
+// legitimately return an empty plain-text response.
+func TestTranscribeEmptyPlainTextPassesThrough(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	reg := testRegistry()
+	res, err := reg.Transcribe(context.Background(), Provider{
+		Kind: KindOpenAI, BaseURL: server.URL,
+	}, TranscriptionRequest{
+		Model: "whisper",
+		File:  TranscriptionFile{FieldName: "file", Filename: "silence.wav", ContentType: "audio/wav", Data: []byte("x")},
+	})
+	if err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != 0 || res.ContentType != "text/plain; charset=utf-8" {
+		t.Errorf("empty transcription = content-type %q body %q, want empty text/plain", res.ContentType, body)
+	}
+}

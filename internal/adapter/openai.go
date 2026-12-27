@@ -1099,7 +1099,49 @@ func (openAIAdapter) Speech(ctx context.Context, client *http.Client, p Provider
 	if err != nil {
 		return nil, err
 	}
-	return audioResponse(p, endpoint, response, isSpeechResponseType)
+	result, err := audioResponse(p, endpoint, response, isSpeechResponseType)
+	if err != nil {
+		return nil, err
+	}
+	return requireSpeechByte(result, response.StatusCode)
+}
+
+// requireSpeechByte confirms a speech answer carries audio before the handler
+// commits a 200 and bills the request. A 200 with an empty body, an unknown
+// length that ends before its first byte, or a failed first read is a failed
+// synthesis. The peeked byte is put back in front of the provider stream, which
+// remains responsible for Close. Transcriptions are not held to this rule: a
+// silent recording may legitimately produce an empty transcript.
+func requireSpeechByte(result *AudioResponse, status int) (*AudioResponse, error) {
+	var first [1]byte
+	n, err := result.Body.Read(first[:])
+	for n == 0 && err == nil {
+		n, err = result.Body.Read(first[:])
+	}
+	if n == 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		_ = result.Body.Close()
+		if n == 0 && errors.Is(err, io.EOF) {
+			return nil, &Error{
+				Kind:    ErrorUpstream,
+				Status:  status,
+				Message: "The provider returned an empty speech response.",
+			}
+		}
+		return nil, unreadable(err, "The provider returned a speech response we could not read.")
+	}
+	body := result.Body
+	result.Body = prefixedReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(first[:]), body),
+		Closer: body,
+	}
+	return result, nil
+}
+
+// prefixedReadCloser puts consumed bytes back in front of a stream while
+// leaving Close on the stream that opened it.
+type prefixedReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 // Transcribe forwards a multipart transcription form, keeping the caller's

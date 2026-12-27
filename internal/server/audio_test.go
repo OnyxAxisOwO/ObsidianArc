@@ -26,6 +26,7 @@ type audioStub struct {
 	contentEncoding string
 	body            string
 	truncate        bool
+	chunkedEmpty    bool
 	paths           []string
 }
 
@@ -36,7 +37,7 @@ func newAudioStub(t *testing.T) *audioStub {
 		raw, _ := io.ReadAll(r.Body)
 		_ = raw
 		stub.mu.Lock()
-		status, contentType, contentEncoding, body, truncate := stub.status, stub.contentType, stub.contentEncoding, stub.body, stub.truncate
+		status, contentType, contentEncoding, body, truncate, chunkedEmpty := stub.status, stub.contentType, stub.contentEncoding, stub.body, stub.truncate, stub.chunkedEmpty
 		stub.paths = append(stub.paths, r.URL.Path)
 		stub.mu.Unlock()
 		w.Header().Set("Content-Type", contentType)
@@ -47,6 +48,12 @@ func newAudioStub(t *testing.T) *audioStub {
 			w.Header().Set("Content-Length", strconv.Itoa(len(body)+64))
 		}
 		w.WriteHeader(status)
+		if chunkedEmpty {
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			return
+		}
 		_, _ = io.WriteString(w, body)
 	}))
 	t.Cleanup(stub.server.Close)
@@ -56,19 +63,25 @@ func newAudioStub(t *testing.T) *audioStub {
 func (s *audioStub) reply(status int, contentType, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.status, s.contentType, s.contentEncoding, s.body, s.truncate = status, contentType, "", body, false
+	s.status, s.contentType, s.contentEncoding, s.body, s.truncate, s.chunkedEmpty = status, contentType, "", body, false, false
 }
 
 func (s *audioStub) replyEncoded(status int, contentType, encoding, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.status, s.contentType, s.contentEncoding, s.body, s.truncate = status, contentType, encoding, body, false
+	s.status, s.contentType, s.contentEncoding, s.body, s.truncate, s.chunkedEmpty = status, contentType, encoding, body, false, false
 }
 
 func (s *audioStub) truncateReply(status int, contentType, body string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.status, s.contentType, s.contentEncoding, s.body, s.truncate = status, contentType, "", body, true
+	s.status, s.contentType, s.contentEncoding, s.body, s.truncate, s.chunkedEmpty = status, contentType, "", body, true, false
+}
+
+func (s *audioStub) chunkedEmptyReply(status int, contentType string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status, s.contentType, s.contentEncoding, s.body, s.truncate, s.chunkedEmpty = status, contentType, "", "", false, true
 }
 
 func (s *audioStub) calls() int {
@@ -482,6 +495,76 @@ func TestAudioTranscriptionBillsAndReleasesThroughWallet(t *testing.T) {
 	}
 	if holds != 0 {
 		t.Errorf("wallet_holds after failed transcription = %d, want 0", holds)
+	}
+}
+
+// An empty speech answer must fail before the server commits 200: the caller
+// gets a neutral 502, the wallet is not debited and no hold remains.
+func TestAudioEmptySpeech(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		chunked bool
+	}{
+		{"zero content length", false},
+		{"chunked immediate EOF", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := newInstance(t)
+			admin := in.register("founder", "a-good-password")
+			member := in.register("member", "a-good-password")
+			upstream := newAudioStub(t)
+			provider := createAudioProvider(t, in, admin, upstream)
+			createAudioModel(t, in, admin, provider, map[string]any{"supports_tts": true})
+			grantDefaultGroupWallet(t, in, 1)
+			in.enableAPI(admin)
+			token := in.mintKey(member)
+			fundWallet(t, in, member.userID, 1_000_000)
+
+			if tc.chunked {
+				upstream.chunkedEmptyReply(http.StatusOK, "audio/mpeg")
+			} else {
+				upstream.reply(http.StatusOK, "audio/mpeg", "")
+			}
+			res := in.doWithKeyBody(http.MethodPost, "/v1/audio/speech", token,
+				`{"model":"Voice Model","input":"hello"}`)
+			if res.Code != http.StatusBadGateway {
+				t.Fatalf("empty speech status = %d, want 502: %s", res.Code, res.Body.String())
+			}
+			if code := errorCodeFromBody(t, res.Body.Bytes()); code != "provider_error" {
+				t.Errorf("error code = %q, want provider_error", code)
+			}
+
+			bal, err := in.server.wallet.Balance(t.Context(), nil, member.userID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			debit := int64(1_000_000) - bal.BalanceMicros
+			if debit != 0 || bal.ReservedMicros != 0 {
+				t.Errorf("wallet after empty speech = debit %d reserved %d, want 0/0", debit, bal.ReservedMicros)
+			}
+			var holds int
+			if err := in.db.QueryRow(t.Context(), `SELECT COUNT(*) FROM wallet_holds WHERE user_id = ?`, member.userID).Scan(&holds); err != nil {
+				t.Fatal(err)
+			}
+			if holds != 0 {
+				t.Errorf("wallet_holds after empty speech = %d, want 0", holds)
+			}
+			var (
+				credits    float64
+				costMicros int64
+				status     string
+				errorCode  string
+			)
+			if err := in.db.QueryRow(t.Context(),
+				`SELECT credits, cost_micros, status, error_code FROM usage_records WHERE user_id = ?`,
+				member.userID).Scan(&credits, &costMicros, &status, &errorCode); err != nil {
+				t.Fatal(err)
+			}
+			if credits != 0 || costMicros != 0 || status != "error" || errorCode != "provider_error" {
+				t.Errorf("empty speech usage row = credits %v cost %d status %q code %q, want zero/error/provider_error",
+					credits, costMicros, status, errorCode)
+			}
+		})
 	}
 }
 
