@@ -276,12 +276,12 @@ describe('the model square page', () => {
 
     expect(rateGroups(card)).toEqual([
       {
-        bound: `Input ≤200k`,
+        bound: `Input ≤200000`,
         rates: { Input: '10', Output: '20', 'Cache read / write': '10 / 10' },
         request: null,
       },
       {
-        bound: `Input >200k`,
+        bound: `Input >200000`,
         rates: { Input: '2', Output: '4', 'Cache read / write': '2 / 2' },
         request: `${t('pricingRequest')}=0.5`,
       },
@@ -291,12 +291,12 @@ describe('the model square page', () => {
     await nextTick();
     expect(rateGroups(card)).toEqual([
       {
-        bound: `Input ≤200k`,
+        bound: `Input ≤200000`,
         rates: { Input: '5', Output: '10', 'Cache read / write': '5 / 5' },
         request: null,
       },
       {
-        bound: `Input >200k`,
+        bound: `Input >200000`,
         rates: { Input: '1', Output: '2', 'Cache read / write': '1 / 1' },
         request: `${t('pricingRequest')}=0.25`,
       },
@@ -309,7 +309,7 @@ describe('the model square page', () => {
     expect(card.textContent).toContain(t('pricingTiered'));
     expect(card.textContent).toContain(t('pricingTierProgressive'));
     expect(card.textContent).toContain(t('pricingTierProgressiveNote'));
-    expect(rateGroups(card).map((group) => group.bound)).toEqual(['Input ≤200k', 'Input >200k']);
+    expect(rateGroups(card).map((group) => group.bound)).toEqual(['Input ≤200000', 'Input >200000']);
   });
 
   it('shows a distinct 1h cache rate and scopes the per-1M unit label to token rows', async () => {
@@ -363,6 +363,95 @@ describe('the model square page', () => {
     expect(card.textContent).toContain(t('pricingImages'));
     expect(ratesOf(card)[t('pricingPerImage')]).toBe('1.5');
     expect(ratesOf(card)[t('pricingRequest')]).toBeUndefined();
+  });
+
+  it('labels only the zero-input image bracket as per image and later tiers as chat requests', async () => {
+    await mountPricing({
+      ...SQUARE,
+      models: [{
+        ...SQUARE.models[0]!,
+        api_name: 'painter-tiered', display_name: 'Painter Tiered',
+        supports_image_gen: true,
+        group_names: ['Double'],
+        endpoints: ['/v1/chat/completions', '/v1/images/generations'],
+        pricing: {
+          mode: 'per_million', tiered: true, tier_mode: 'flat',
+          per_million: { input_per_m: 1, output_per_m: 2, thinking_per_m: 2, cache_read_per_m: 1, cache_write_per_m: 1, cache_write_1h_per_m: 1, request_price: 0.01 },
+          tiers: [
+            {
+              up_to_tokens: 4096, input_price_per_m: 1, output_price_per_m: 2, thinking_price_per_m: 2,
+              cache_read_price_per_m: 1, cache_write_per_m: 1, cache_write_1h_per_m: 1, request_price: 0.01, multiplier: 1,
+            },
+            {
+              up_to_tokens: 0, input_price_per_m: 2, output_price_per_m: 4, thinking_price_per_m: 4,
+              cache_read_price_per_m: 2, cache_write_per_m: 2, cache_write_1h_per_m: 2, request_price: 0.04, multiplier: 4,
+            },
+          ],
+        },
+      }],
+      groups: [{ name: 'Double', billing_multiplier: 2 }],
+      default_group: 'Double',
+    });
+
+    const groups = rateGroups(cardNamed('Painter Tiered'));
+    expect(groups).toEqual([
+      {
+        bound: 'Input ≤4096',
+        rates: { Input: '2', Output: '4', 'Cache read / write': '2 / 2' },
+        request: `${t('pricingPerImage')}=0.02`,
+      },
+      {
+        bound: 'Input >4096',
+        rates: { Input: '4', Output: '8', 'Cache read / write': '4 / 4' },
+        request: `${t('pricingRequest')}=0.08`,
+      },
+    ]);
+    expect(groups[1]?.request).not.toContain(t('pricingPerImage'));
+  });
+
+  it('settles per-image prices at whole micros and shows a free image price', async () => {
+    const image = (
+      name: string,
+      pricing: PricingResponse['models'][number]['pricing'],
+    ): PricingResponse['models'][number] => ({
+      ...SQUARE.models[0]!,
+      api_name: name.toLowerCase().replaceAll(' ', '-'), display_name: name,
+      supports_image_gen: true,
+      group_names: ['Double'],
+      endpoints: ['/v1/images/generations'],
+      pricing,
+    });
+    const perMillion = (request: number): PricingResponse['models'][number]['pricing'] => ({
+      mode: 'per_million',
+      per_million: {
+        input_per_m: 0, output_per_m: 0, thinking_per_m: 0,
+        cache_read_per_m: 0, cache_write_per_m: 0, cache_write_1h_per_m: 0, request_price: request,
+      },
+    });
+    const legacy = (request: number): PricingResponse['models'][number]['pricing'] => ({
+      mode: 'legacy',
+      legacy: { request, input_per_1k: 0, output_per_1k: 0, reasoning_per_1k: 0 },
+    });
+    await mountPricing({
+      ...SQUARE,
+      models: [
+        image('Tiny multiplier', perMillion(0.005 * 0.3335)),
+        image('Rounds to free', perMillion(0.000001 * 0.4)),
+        image('Rounds to two', perMillion(0.000001 * 0.6)),
+        image('Free image', perMillion(0)),
+        image('Legacy tiny', legacy(0.005 * 0.3335)),
+        image('Legacy single round', legacy(0.000001 * 0.6)),
+      ],
+      groups: [{ name: 'Double', billing_multiplier: 2 }],
+      default_group: 'Double',
+    });
+
+    expect(ratesOf(cardNamed('Tiny multiplier'))[t('pricingPerImage')]).toBe('0.003336');
+    expect(ratesOf(cardNamed('Rounds to free'))[t('pricingPerImage')]).toBe('0');
+    expect(ratesOf(cardNamed('Rounds to two'))[t('pricingPerImage')]).toBe('0.000002');
+    expect(ratesOf(cardNamed('Free image'))[t('pricingPerImage')]).toBe('0');
+    expect(ratesOf(cardNamed('Legacy tiny'))[t('pricingPerImage')]).toBe('0.003335');
+    expect(ratesOf(cardNamed('Legacy single round'))[t('pricingPerImage')]).toBe('0.000001');
   });
 
   it('gives view-only rows no copyable id or button and keeps duplicate display names distinct', async () => {

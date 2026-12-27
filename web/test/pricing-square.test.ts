@@ -6,6 +6,7 @@ import {
   formatMultiplier,
   formatPrice,
   groupMultiplier,
+  imagePriceMicros,
   initialGroupName,
   normalizeMultiplier,
   resolveRates,
@@ -141,9 +142,12 @@ describe('resolveRates', () => {
     expect(slowed.tiers[1]?.upToTokens).toBe(0);
   });
 
-  it('labels tier bounds the way the model details sheet does', () => {
-    expect(tierBoundLabel({ upToTokens: 200000 }, 0)).toBe('≤200k');
-    expect(tierBoundLabel({ upToTokens: 0 }, 200000)).toBe('>200k');
+  it('labels tier bounds with exact input token counts', () => {
+    expect(tierBoundLabel({ upToTokens: 4095 }, 0)).toBe('≤4095');
+    expect(tierBoundLabel({ upToTokens: 4096 }, 0)).toBe('≤4096');
+    expect(tierBoundLabel({ upToTokens: 4097 }, 0)).toBe('≤4097');
+    expect(tierBoundLabel({ upToTokens: 200000 }, 0)).toBe('≤200000');
+    expect(tierBoundLabel({ upToTokens: 0 }, 200000)).toBe('>200000');
     expect(tierBoundLabel({ upToTokens: 0 }, 0)).toBe('∞');
   });
 
@@ -195,7 +199,21 @@ describe('group multipliers', () => {
     expect(formatMultiplier(0.05)).toBe('0.05x');
     expect(formatMultiplier(1)).toBe('1x');
     expect(formatMultiplier(0.25)).toBe('0.25x');
+    expect(formatMultiplier(0.00001)).toBe('0.00001x');
     expect(formatMultiplier(0)).toBe('1x');
+  });
+
+  it('settles an image price in whole micros the way the image billing path does', () => {
+    // Per-million charges are first converted to micros at 1x, while legacy
+    // keeps its raw precision until the settlement rounding after the group
+    // multiplier. Both must land on the displayed price.
+    expect(imagePriceMicros(0.005 * 0.3335, 2, 'per_million')).toBe(3336);
+    expect(imagePriceMicros(0.001668, 2, 'per_million')).toBe(3336);
+    expect(imagePriceMicros(0.000001 * 0.4, 2, 'per_million')).toBe(0);
+    expect(imagePriceMicros(0.000001 * 0.6, 2, 'per_million')).toBe(2);
+    expect(imagePriceMicros(0.005 * 0.3335, 2, 'legacy')).toBe(3335);
+    expect(imagePriceMicros(0.000001 * 0.6, 2, 'legacy')).toBe(1);
+    expect(imagePriceMicros(0, 2, 'per_million')).toBe(0);
   });
 
   it('picks the signed-in group, then the default group, then the first listed', () => {

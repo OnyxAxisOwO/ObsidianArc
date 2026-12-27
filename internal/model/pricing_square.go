@@ -350,11 +350,16 @@ func squareEndpoints(m Model, providerKind adapter.Kind) []string {
 
 func quotePricing(m Model) PricingQuote {
 	modelMult := m.effectiveMultiplier(1)
+	// Image calls settle CalculateCost(empty, 1).Credits times the group
+	// multiplier, so quotes take their request base from that same value: it is
+	// already rounded to micros for per-million rates and stays unrounded for
+	// legacy weights until settlement rounds the scaled charge once.
+	requestBase := m.CalculateCost(adapter.Usage{}, 1).Credits
 	if m.PricingMode != PricingPerMillion {
 		return PricingQuote{
 			Mode: PricingLegacy,
 			Legacy: &PricingQuoteLegacy{
-				Request:        m.Request * modelMult,
+				Request:        requestBase,
 				InputPer1k:     m.InputToken * modelMult,
 				OutputPer1k:    m.OutputToken * modelMult,
 				ReasoningPer1k: m.ReasoningToken * modelMult,
@@ -371,9 +376,15 @@ func quotePricing(m Model) PricingQuote {
 		if !quote.TierMode.Valid() {
 			quote.TierMode = TierModeFlat
 		}
-		for _, tier := range tiers {
+		for i, tier := range tiers {
 			resolved := rates.applyTier(tier)
 			bracketMult := modelMult * resolved.tierMult
+			requestPrice := max(0.0, m.RequestPrice) * bracketMult
+			if i == 0 {
+				// An image request has no input tokens and selects the first
+				// bracket, which is where its per-image base comes from.
+				requestPrice = requestBase
+			}
 			quote.Tiers = append(quote.Tiers, PricingQuoteTier{
 				UpToTokens:            tier.UpToTokens,
 				InputPricePerM:        resolved.input * bracketMult,
@@ -382,7 +393,7 @@ func quotePricing(m Model) PricingQuote {
 				CacheReadPricePerM:    resolved.cacheRead * bracketMult,
 				CacheWritePricePerM:   resolved.cacheWrite5m * bracketMult,
 				CacheWrite1hPricePerM: resolved.cacheWrite1h * bracketMult,
-				RequestPrice:          max(0.0, m.RequestPrice) * bracketMult,
+				RequestPrice:          requestPrice,
 				Multiplier:            bracketMult,
 			})
 		}
@@ -406,7 +417,7 @@ func quotePricing(m Model) PricingQuote {
 		CacheReadPerM:    rates.cacheRead * modelMult,
 		CacheWritePerM:   rates.cacheWrite5m * modelMult,
 		CacheWrite1hPerM: rates.cacheWrite1h * modelMult,
-		RequestPrice:     max(0.0, m.RequestPrice) * modelMult,
+		RequestPrice:     requestBase,
 	}
 	return quote
 }

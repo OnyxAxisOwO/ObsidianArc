@@ -21,7 +21,9 @@ import {
   formatMultiplier,
   formatPrice,
   groupMultiplier,
+  imagePriceMicros,
   initialGroupName,
+  microsToUnits,
   resolveRates,
   tierBoundLabel,
   type CapabilityFilter,
@@ -127,7 +129,7 @@ function buildGroup(
   bound: string,
   rates: GroupRates,
   mode: PricingMode,
-  requestLabel: StringKey,
+  request: RateRow | null,
 ): RateGroup {
   const tokenRows: RateRow[] = [
     { labelKey: 'pricingInput', value: formatPrice(rates.input) },
@@ -150,31 +152,55 @@ function buildGroup(
   return {
     bound,
     tokenRows,
-    request: rates.request > 0 ? { labelKey: requestLabel, value: formatPrice(rates.request) } : null,
+    request,
   };
 }
 
-function groupsFor(rates: ResolvedRates, requestLabel: StringKey): RateGroup[] {
+function requestRow(request: number): RateRow | null {
+  return request > 0 ? { labelKey: 'pricingRequest', value: formatPrice(request) } : null;
+}
+
+function imageRequestRow(baseRequest: number, multiplier: number, mode: PricingMode): RateRow {
+  return {
+    labelKey: 'pricingPerImage',
+    value: formatPrice(microsToUnits(imagePriceMicros(baseRequest, multiplier, mode))),
+  };
+}
+
+function groupsFor(
+  rates: ResolvedRates,
+  resolved: ResolvedRates,
+  multiplier: number,
+  image: boolean,
+): RateGroup[] {
   if (rates.tiers.length === 0) {
-    return [buildGroup('', rates, rates.mode, requestLabel)];
+    const request = image
+      ? imageRequestRow(resolved.request, multiplier, resolved.mode)
+      : requestRow(rates.request);
+    return [buildGroup('', rates, rates.mode, request)];
   }
   let previousUpTo = 0;
-  return rates.tiers.map((tier) => {
+  return rates.tiers.map((tier, index) => {
     const bound = tierBoundLabel(tier, previousUpTo);
     if (tier.upToTokens > 0) previousUpTo = tier.upToTokens;
-    return buildGroup(t('pricingTierInputBound', { bound }), tierRates(tier), rates.mode, requestLabel);
+    // Image calls have zero input tokens, so only the first bracket is the
+    // per-image price; later brackets are chat per-request rates.
+    const request = image && index === 0
+      ? imageRequestRow(resolved.tiers[0]?.request ?? 0, multiplier, resolved.mode)
+      : requestRow(tier.request);
+    return buildGroup(t('pricingTierInputBound', { bound }), tierRates(tier), rates.mode, request);
   });
 }
 
 const cards = computed<Card[]>(() => visible.value.map((model, index) => {
-  const rates = applyGroupMultiplier(resolveRates(model.pricing), multiplier.value);
-  const requestLabel: StringKey = model.supports_image_gen ? 'pricingPerImage' : 'pricingRequest';
+  const resolved = resolveRates(model.pricing);
+  const rates = applyGroupMultiplier(resolved, multiplier.value);
   return {
     // Usable rows are keyed by their copyable id; view-only rows have none, so
     // their display name and position keep them distinct without leaking an id.
     key: model.usable && model.api_name ? `api:${model.api_name}` : `row:${model.display_name}#${index}`,
     model,
-    groups: groupsFor(rates, requestLabel),
+    groups: groupsFor(rates, resolved, multiplier.value, model.supports_image_gen),
     badges: BADGES.filter((badge) => model.endpoints.includes(badge.endpoint)).map((badge) => badge.labelKey),
     tiered: rates.tiered,
     progressive: rates.tiered && rates.tierMode === 'progressive',

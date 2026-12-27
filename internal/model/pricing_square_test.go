@@ -217,6 +217,109 @@ func TestPricingQuoteLegacyPreservesWeightsAndNeverZeroesNonZeroRates(t *testing
 	}
 }
 
+func TestPricingQuoteRequestBaseMatchesImageSettlement(t *testing.T) {
+	cases := []struct {
+		name       string
+		model      Model
+		group      float64
+		wantMicros int64
+	}{
+		{
+			name:       "per-million rounded at 1x then scaled",
+			model:      Model{Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.005, PriceMultiplier: 0.3335}},
+			group:      2,
+			wantMicros: 3336,
+		},
+		{
+			name:       "per-million settles to free",
+			model:      Model{Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.000001, PriceMultiplier: 0.4}},
+			group:      2,
+			wantMicros: 0,
+		},
+		{
+			name:       "per-million settles to two micros",
+			model:      Model{Pricing: Pricing{PricingMode: PricingPerMillion, RequestPrice: 0.000001, PriceMultiplier: 0.6}},
+			group:      2,
+			wantMicros: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			quote := quotePricing(tc.model)
+			if quote.PerMillion == nil {
+				t.Fatalf("quote = %+v, want a per_million quote", quote)
+			}
+			wantBase := tc.model.CalculateCost(adapter.Usage{}, 1).Credits
+			if quote.PerMillion.RequestPrice != wantBase {
+				t.Fatalf("quote request base = %v, want CalculateCost(empty, 1).Credits = %v", quote.PerMillion.RequestPrice, wantBase)
+			}
+			if got := UnitsToMicros(quote.PerMillion.RequestPrice * tc.group); got != tc.wantMicros {
+				t.Fatalf("single-image settlement = %d micros, want %d", got, tc.wantMicros)
+			}
+		})
+	}
+}
+
+func TestPricingQuoteTieredImageBaseUsesEmptyUsageCost(t *testing.T) {
+	model := Model{Pricing: Pricing{
+		PricingMode:     PricingPerMillion,
+		RequestPrice:    0.005,
+		PriceMultiplier: 0.3335,
+		PricingTierMode: TierModeFlat,
+		PricingTiers: []PricingTier{
+			{UpToTokens: 4096, InputPricePerM: 1, OutputPricePerM: 2, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1, Multiplier: 1},
+			{UpToTokens: 0, InputPricePerM: 2, OutputPricePerM: 4, ThinkingPricePerM: -1, CacheReadPricePerM: -1, CacheWritePricePerM: -1, CacheWrite1hPricePerM: -1, Multiplier: 1.5},
+		},
+	}}
+	quote := quotePricing(model)
+	if len(quote.Tiers) != 2 {
+		t.Fatalf("tiers = %+v, want 2 brackets", quote.Tiers)
+	}
+	wantBase := model.CalculateCost(adapter.Usage{}, 1).Credits
+	if quote.Tiers[0].RequestPrice != wantBase {
+		t.Fatalf("first bracket request base = %v, want CalculateCost(empty, 1).Credits = %v", quote.Tiers[0].RequestPrice, wantBase)
+	}
+	if quote.PerMillion == nil || quote.PerMillion.RequestPrice != wantBase {
+		t.Fatalf("scalar request base = %+v, want %v", quote.PerMillion, wantBase)
+	}
+	if got := UnitsToMicros(quote.Tiers[0].RequestPrice * 2); got != 3336 {
+		t.Fatalf("first bracket single-image settlement = %d micros, want 3336", got)
+	}
+	// Later brackets are chat per-request rates and keep their raw precision.
+	if want := 0.005 * 0.3335 * 1.5; math.Abs(quote.Tiers[1].RequestPrice-want) > 1e-12 {
+		t.Fatalf("second bracket request price = %v, want %v", quote.Tiers[1].RequestPrice, want)
+	}
+}
+
+func TestPricingQuoteLegacyImageBaseKeepsUnroundedCredits(t *testing.T) {
+	model := Model{
+		Weights: Weights{Request: 0.005},
+		Pricing: Pricing{PricingMode: PricingLegacy, PriceMultiplier: 0.3335},
+	}
+	quote := quotePricing(model)
+	if quote.Legacy == nil {
+		t.Fatalf("quote = %+v, want a legacy quote", quote)
+	}
+	wantBase := model.CalculateCost(adapter.Usage{}, 1).Credits
+	if quote.Legacy.Request != wantBase {
+		t.Fatalf("legacy request base = %v, want CalculateCost(empty, 1).Credits = %v", quote.Legacy.Request, wantBase)
+	}
+	if got := UnitsToMicros(quote.Legacy.Request * 2); got != 3335 {
+		t.Fatalf("legacy single-image settlement = %d micros, want 3335 (one rounding, not pre-rounded)", got)
+	}
+	tiny := Model{
+		Weights: Weights{Request: 0.000001},
+		Pricing: Pricing{PricingMode: PricingLegacy, PriceMultiplier: 0.6},
+	}
+	tinyQuote := quotePricing(tiny)
+	if tinyQuote.Legacy == nil {
+		t.Fatalf("tiny quote = %+v, want a legacy quote", tinyQuote)
+	}
+	if got := UnitsToMicros(tinyQuote.Legacy.Request * 2); got != 1 {
+		t.Fatalf("tiny legacy single-image settlement = %d micros, want 1", got)
+	}
+}
+
 func TestEffectiveGroupMultiplierMirrorsBilling(t *testing.T) {
 	for _, tc := range []struct {
 		in   float64

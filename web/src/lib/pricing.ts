@@ -6,8 +6,6 @@
 // at a group multiplier of 1; multiplying by the selected group's multiplier
 // makes the card match what billing actually charges that group.
 
-import { compactNumber } from './format';
-
 export type PricingMode = 'legacy' | 'per_million';
 export type TierMode = 'flat' | 'progressive';
 
@@ -217,15 +215,40 @@ export function formatPrice(value: number): string {
   return value.toPrecision(2);
 }
 
+const MICROS_PER_UNIT = 1_000_000;
+
+function unitsToMicros(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.round(value * MICROS_PER_UNIT);
+}
+
+export function microsToUnits(micros: number): number {
+  return micros / MICROS_PER_UNIT;
+}
+
+// Mirrors the image billing path: CalculateCost(empty, 1).Credits is already
+// rounded to whole micros for per_million quotes but keeps raw precision for
+// legacy weights, and the settlement scales that base by the group multiplier
+// before the one final conversion to micros.
+export function imagePriceMicros(baseRequest: number, multiplier: number, mode: PricingMode): number {
+  const base = nonNegative(baseRequest);
+  const perImage = mode === 'per_million' ? unitsToMicros(base) / MICROS_PER_UNIT : base;
+  return unitsToMicros(perImage * normalizeMultiplier(multiplier));
+}
+
 export function tierBoundLabel(tier: { upToTokens: number }, previousUpTo: number): string {
-  if (tier.upToTokens > 0) return `≤${compactNumber(tier.upToTokens)}`;
-  if (previousUpTo > 0) return `>${compactNumber(previousUpTo)}`;
+  // Billing selects flat brackets with inputTokens <= upToTokens, so a rounded
+  // "4.1k" label would put 4097 tokens on the wrong side of the boundary.
+  if (tier.upToTokens > 0) return `≤${Math.trunc(tier.upToTokens)}`;
+  if (previousUpTo > 0) return `>${Math.trunc(previousUpTo)}`;
   return '∞';
 }
 
 export function formatMultiplier(value: number): string {
   const multiplier = normalizeMultiplier(value);
-  return `${String(Number(multiplier.toFixed(4)))}x`;
+  // Significant digits keep legal small multipliers such as 0.00001 from
+  // collapsing to "0x" after fixed-decimal rounding.
+  return `${String(Number(multiplier.toPrecision(6)))}x`;
 }
 
 export const CAPABILITY_FILTERS = ['reasoning', 'vision', 'tools', 'image'] as const;
