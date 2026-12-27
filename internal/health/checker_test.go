@@ -542,3 +542,55 @@ func TestAQuietModelsFailedProbeCanReachItsThreshold(t *testing.T) {
 		t.Fatal("failed probe was not retried in its evidence window")
 	}
 }
+
+// Audio endpoints and picture-only models are not chat models, so a synthetic
+// chat ping would fail for reasons that are not an outage. With DisableAfter=1
+// that false failure would switch the audio model off on the first sweep.
+// Ordinary chat and mixed image models still serve chat and stay probed.
+func TestAudioProbe(t *testing.T) {
+	checker, models, chat := checkerFixture(t)
+	ctx := context.Background()
+	resolver := &scriptedResolver{}
+	checker.Providers = resolver
+
+	create := func(modelID string, caps model.Capabilities) model.Model {
+		t.Helper()
+		record, err := models.Create(ctx, model.CreateInput{
+			ProviderID: chat.ProviderID, ModelID: modelID, DisplayName: modelID,
+			Enabled: true, Capabilities: caps,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+	tts := create("tts-1", model.Capabilities{SupportsTTS: true})
+	asr := create("whisper-1", model.Capabilities{SupportsASR: true})
+	imageOnly := create("image-only", model.Capabilities{SupportsImageGen: true})
+	mixed := create("image-chat", model.Capabilities{SupportsImageGen: true, SupportsChatImageGen: true})
+
+	checker.Run(ctx, Policy{Probe: true, Window: time.Hour, DisableAfter: 1})
+
+	if resolver.calls != 2 {
+		t.Errorf("probes sent = %d, want 2 for the chat model and the mixed image model", resolver.calls)
+	}
+	for _, skipped := range []model.Model{tts, asr, imageOnly} {
+		if !reload(t, models, skipped.ID).Enabled {
+			t.Errorf("%s was disabled by a chat probe it cannot answer", skipped.ModelID)
+		}
+		var probes int
+		if err := checker.Store.db.QueryRow(ctx,
+			`SELECT COUNT(*) FROM model_probes WHERE model_id = ?`, skipped.ID).Scan(&probes); err != nil {
+			t.Fatal(err)
+		}
+		if probes != 0 {
+			t.Errorf("%s received %d chat probes, want 0", skipped.ModelID, probes)
+		}
+	}
+	if reload(t, models, chat.ID).Enabled {
+		t.Error("the ordinary chat model was not probed")
+	}
+	if reload(t, models, mixed.ID).Enabled {
+		t.Error("the mixed image model that also serves chat was not probed")
+	}
+}

@@ -950,3 +950,53 @@ func TestAudioCompressedResponseIsRejectedWithoutCharge(t *testing.T) {
 		t.Errorf("wallet after identity call = balance %d reserved %d, want 900000/0", bal.BalanceMicros, bal.ReservedMicros)
 	}
 }
+
+// A manual health probe must use the same chat-only rule as the background
+// sweeper: TTS and ASR models never receive a chat ping, while an ordinary
+// chat model and a mixed image model that also serves chat are still probed.
+func TestAudioProbe(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	upstream := newAudioStub(t)
+	upstream.reply(http.StatusOK, "application/json", `{"choices":[{"message":{"content":"pong"},"finish_reason":"stop"}]}`)
+	provider := createAudioProvider(t, in, admin, upstream)
+	tts := createAudioModel(t, in, admin, provider, map[string]any{"model_id": "tts-1", "supports_tts": true})
+	asr := createAudioModel(t, in, admin, provider, map[string]any{
+		"model_id": "whisper-1", "supports_tts": false, "supports_asr": true,
+	})
+	chat := createAudioModel(t, in, admin, provider, map[string]any{"model_id": "chat-1", "supports_tts": false})
+	mixed := createAudioModel(t, in, admin, provider, map[string]any{
+		"model_id": "image-chat", "supports_tts": false,
+		"supports_image_gen": true, "supports_chat_image_gen": true,
+	})
+
+	response := in.do(http.MethodPost, "/api/admin/health/probe", nil, admin)
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST /api/admin/health/probe = %d: %s", response.Code, response.Body.String())
+	}
+	if body := response.Body.String(); !strings.Contains(body, `"total":2`) || !strings.Contains(body, `"completed":2`) {
+		t.Errorf("probe stream = %s, want only the chat-capable models in the run", body)
+	}
+	if got := upstream.calls(); got != 2 {
+		t.Errorf("upstream chat probes = %d, want 2 for the chat and mixed image models", got)
+	}
+	for _, tc := range []struct {
+		name  string
+		id    string
+		probe int
+	}{
+		{"TTS", tts, 0},
+		{"ASR", asr, 0},
+		{"chat", chat, 1},
+		{"mixed image", mixed, 1},
+	} {
+		var probes int
+		if err := in.db.QueryRow(t.Context(),
+			`SELECT COUNT(*) FROM model_probes WHERE model_id = ?`, tc.id).Scan(&probes); err != nil {
+			t.Fatal(err)
+		}
+		if probes != tc.probe {
+			t.Errorf("%s model recorded %d probes, want %d", tc.name, probes, tc.probe)
+		}
+	}
+}
