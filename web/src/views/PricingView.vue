@@ -3,7 +3,7 @@
 // it. Public by default, but the operator can require a session or take the
 // page away; the router consults the same /api/site switches before this ever
 // mounts, so a disabled square does not flash an error.
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRouter, type RouteLocationRaw } from 'vue-router';
 import { ApiError } from '@/api/client';
 import { fetchPricing } from '@/api/pricing';
@@ -25,6 +25,7 @@ import {
   tierBoundLabel,
   type CapabilityFilter,
   type PricingMode,
+  type PricingGroup,
   type PricingModel,
   type PricingResponse,
   type ResolvedRates,
@@ -75,11 +76,21 @@ interface Card {
   groups: RateGroup[];
   badges: StringKey[];
   tiered: boolean;
+  progressive: boolean;
   tierModeKey: StringKey;
 }
 
 const signedIn = computed(() => !!currentUser.value);
-const groups = computed(() => square.value?.groups ?? []);
+// The server publishes groups that can reach a visible model and also puts a
+// signed-in account's own group in current_group. Merging it into the chips
+// covers a group the published list omits, so its chip stays selected and its
+// multiplier still applies.
+const groups = computed<PricingGroup[]>(() => {
+  const published = square.value?.groups ?? [];
+  const current = square.value?.current_group;
+  if (!current?.name || published.some((group) => group.name === current.name)) return published;
+  return [...published, current];
+});
 const currentGroup = computed(() => square.value?.current_group ?? null);
 const multiplier = computed(() => groupMultiplier(groups.value, selectedGroup.value));
 const visible = computed(() => filterModels(square.value?.models ?? [], query.value, selectedCaps.value));
@@ -146,7 +157,7 @@ function groupsFor(rates: ResolvedRates, requestLabel: StringKey): RateGroup[] {
   return rates.tiers.map((tier) => {
     const bound = tierBoundLabel(tier, previousUpTo);
     if (tier.upToTokens > 0) previousUpTo = tier.upToTokens;
-    return buildGroup(bound, tierRates(tier), rates.mode, requestLabel);
+    return buildGroup(t('pricingTierInputBound', { bound }), tierRates(tier), rates.mode, requestLabel);
   });
 }
 
@@ -161,6 +172,7 @@ const cards = computed<Card[]>(() => visible.value.map((model, index) => {
     groups: groupsFor(rates, requestLabel),
     badges: BADGES.filter((badge) => model.endpoints.includes(badge.endpoint)).map((badge) => badge.labelKey),
     tiered: rates.tiered,
+    progressive: rates.tiered && rates.tierMode === 'progressive',
     tierModeKey: tierModeKey(rates),
   };
 }));
@@ -174,23 +186,38 @@ function normalizeSelection(response: PricingResponse): void {
   selectedGroup.value = initialGroupName(response);
 }
 
+let alive = true;
+let controller: AbortController | null = null;
+onBeforeUnmount(() => {
+  alive = false;
+  controller?.abort();
+});
+
 async function leave(target: RouteLocationRaw): Promise<void> {
   try {
     const failure = await router.replace(target);
-    if (failure) error.value = t('pricingLoadFailed');
+    if (failure && alive) error.value = t('pricingLoadFailed');
   } catch {
-    error.value = t('pricingLoadFailed');
+    if (alive) error.value = t('pricingLoadFailed');
   }
 }
 
 async function load(): Promise<void> {
+  controller?.abort();
+  const current = new AbortController();
+  controller = current;
   loading.value = true;
   error.value = '';
   try {
-    const response = await fetchPricing();
+    const response = await fetchPricing(current.signal);
+    if (!alive || current.signal.aborted) return;
     square.value = response;
     normalizeSelection(response);
   } catch (failure) {
+    // A response that lands after the reader left this page must not clear
+    // their session or navigate them away from wherever they went.
+    if (!alive || current.signal.aborted) return;
+    if (router.currentRoute.value.path !== '/pricing') return;
     if (failure instanceof ApiError) {
       if (failure.status === 404) {
         await leave('/');
@@ -207,7 +234,7 @@ async function load(): Promise<void> {
     }
     error.value = t('pricingLoadFailed');
   } finally {
-    loading.value = false;
+    if (alive) loading.value = false;
   }
 }
 
@@ -276,7 +303,7 @@ onMounted(() => { void load(); });
               :aria-pressed="selectedCaps.includes(cap.id)" @click="toggleCapability(cap.id)"
             >{{ t(cap.labelKey) }}</button>
           </div>
-          <p v-if="signedIn && currentGroup" class="oa-pricing-note">
+          <p v-if="signedIn && currentGroup && currentGroup.name" class="oa-pricing-note">
             {{ t('pricingYourGroup') }}: {{ currentGroup.name }} ({{ formatMultiplier(currentGroup.billing_multiplier) }})
           </p>
           <p class="oa-pricing-note">{{ t('pricingCreditsNote') }}</p>
@@ -317,6 +344,7 @@ onMounted(() => { void load(); });
                 {{ t('specContext') }} {{ compactNumber(card.model.context_window) }}
               </span>
             </div>
+            <p v-if="card.progressive" class="oa-pricing-note">{{ t('pricingTierProgressiveNote') }}</p>
             <div v-for="(group, index) in card.groups" :key="index" class="oa-pricing-rates-block">
               <div v-if="group.bound" class="oa-pricing-tier-head">
                 <span class="oa-pricing-tier-bound">{{ group.bound }}</span>
@@ -338,7 +366,7 @@ onMounted(() => { void load(); });
           </article>
         </div>
         <div v-else class="oa-pricing-state">
-          <p>{{ t('pricingEmpty') }}</p>
+          <p>{{ hasFilters ? t('pricingEmpty') : t('pricingEmptyCatalogue') }}</p>
           <button v-if="hasFilters" type="button" class="oa-pricing-btn" @click="clearFilters">
             {{ t('pricingClearFilters') }}
           </button>

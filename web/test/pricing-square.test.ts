@@ -145,6 +145,21 @@ describe('resolveRates', () => {
     expect(tierBoundLabel({ upToTokens: 0 }, 200000)).toBe('>200k');
     expect(tierBoundLabel({ upToTokens: 0 }, 0)).toBe('∞');
   });
+
+  it('resolves -1 inheritance markers inside unresolved tiers', () => {
+    const rates = resolveRates({
+      mode: 'per_million',
+      per_million: { input_per_m: 2, output_per_m: 8, thinking_per_m: 8, cache_read_per_m: 2, cache_write_per_m: 2, cache_write_1h_per_m: 2, request_price: 0 },
+      tiers: [{
+        up_to_tokens: 0, input_price_per_m: 2, output_price_per_m: 8, thinking_price_per_m: -1,
+        cache_read_price_per_m: -1, cache_write_per_m: -1, cache_write_1h_per_m: -1, request_price: 0,
+      }],
+    });
+    expect(rates.tiers[0]).toEqual({
+      upToTokens: 0, input: 2, output: 8, thinking: 8,
+      cacheRead: 2, cacheWrite: 2, cacheWrite1h: 2, request: 0,
+    });
+  });
 });
 
 describe('group multipliers', () => {
@@ -187,6 +202,9 @@ describe('group multipliers', () => {
     expect(initialGroupName({ ...base, current_group: { name: 'A', billing_multiplier: 0.5 } })).toBe('A');
     expect(initialGroupName(base)).toBe('Default');
     expect(initialGroupName({ models: [], groups: [{ name: 'A', billing_multiplier: 1 }], default_group: '' })).toBe('A');
+    // An account whose group vanished has an empty current-group name; the
+    // default group is the sane fallback rather than no chip at all.
+    expect(initialGroupName({ ...base, current_group: { name: '', billing_multiplier: 0.5 } })).toBe('Default');
   });
 });
 
@@ -204,6 +222,16 @@ describe('filterModels', () => {
     expect(filterModels(models, 'pictures').map((entry) => entry.api_name)).toEqual(['vision-pro']);
     expect(filterModels(models, '  ').map((entry) => entry.api_name)).toEqual(['alpha-chat', 'vision-pro', 'painter', 'chat-painter']);
     expect(filterModels(models, 'nope')).toEqual([]);
+  });
+
+  it('does not match omitted api_names as the literal undefined', () => {
+    const viewOnly = model({
+      display_name: 'View Only', description: 'Visible without permission', usable: false,
+    });
+    delete viewOnly.api_name;
+    expect(filterModels([viewOnly], 'undefined')).toEqual([]);
+    expect(filterModels([viewOnly], 'view only')).toHaveLength(1);
+    expect(filterModels([viewOnly], 'permission')).toHaveLength(1);
   });
 
   it('combines capability filters with AND semantics', () => {

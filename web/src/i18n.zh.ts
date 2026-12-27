@@ -1250,4 +1250,7 @@ export const zh: Record<CoreKey, string> = {
   pricingGroupsLabel: '计费分组',
   pricingCapabilitiesLabel: '模型能力',
   pricingCreditsNote: '价格单位为积分。',
+  pricingTierProgressiveNote: '输入 Token 按阶梯分段计费；输出、思考与按次费用取所达最高阶梯的费率，缓存 Token 按输入各分桶的比例分摊。',
+  pricingTierInputBound: '输入 {bound}',
+  pricingEmptyCatalogue: '暂未上架任何模型。',
 };

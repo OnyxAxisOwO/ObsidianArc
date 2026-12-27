@@ -1268,6 +1268,9 @@ const en = {
   pricingGroupsLabel: 'Billing groups',
   pricingCapabilitiesLabel: 'Capabilities',
   pricingCreditsNote: 'Prices are in credits.',
+  pricingTierProgressiveNote: 'Input tokens are split across brackets; output, thinking and per-request fees use the highest bracket reached, and cache tokens follow the same bracket proportions as input.',
+  pricingTierInputBound: 'Input {bound}',
+  pricingEmptyCatalogue: 'No models are listed yet.',
 } as const;
 
 // The keys only the backoffice names are typed here like every other, but

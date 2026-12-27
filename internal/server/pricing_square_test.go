@@ -606,6 +606,55 @@ func TestPricingEndpointOmitsUnrelatedGroupsForAnonymous(t *testing.T) {
 	}
 }
 
+func TestPricingEndpointIncludesSignedInAdminsOwnGroupInPublishedGroups(t *testing.T) {
+	in := newInstance(t)
+	admin := in.register("founder", "a-good-password")
+	ctx := context.Background()
+	groups := group.NewStore(in.db)
+	adminGroup, err := groups.Create(ctx, nil, group.CreateInput{
+		Name: "Staff", BillingMultiplier: 0.3, AllowAllModels: false,
+		APIAccess: true, AllowStats: true, AllowDeleteConversations: true, AllowTerminal: true, ShowExpiry: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := in.do(http.MethodPatch, "/api/admin/users/"+admin.userID, map[string]any{"group_id": adminGroup.ID}, admin); res.Code != http.StatusOK {
+		t.Fatalf("move admin to grant-less group: %d %s", res.Code, res.Body.String())
+	}
+
+	providerID := pricingProvider(t, in, admin, "Upstream", "https://api.example.com/v1", "sk-key-0123")
+	// No group grants at all: Staff reaches no listed model, but the
+	// administrator still sees the catalogue and must also see its own group.
+	pricingModel(t, in, admin, map[string]any{
+		"provider_id": providerID, "model_id": "visible-admin", "api_name": "visible-admin",
+		"display_name": "Visible Admin", "enabled": true, "group_grants": []map[string]string{},
+	})
+
+	res := in.do(http.MethodGet, "/api/pricing", nil, admin)
+	if res.Code != http.StatusOK {
+		t.Fatalf("admin pricing: %d %s", res.Code, res.Body.String())
+	}
+	square := decode[model.SquareResponse](t, res)
+	if square.CurrentGroup == nil || square.CurrentGroup.Name != "Staff" || square.CurrentGroup.BillingMultiplier != 0.3 {
+		t.Fatalf("admin current group = %+v", square.CurrentGroup)
+	}
+	if len(square.Models) != 1 || square.Models[0].APIName != "visible-admin" {
+		t.Fatalf("admin models = %+v", square.Models)
+	}
+	counts := map[string]int{}
+	multipliers := map[string]float64{}
+	for _, g := range square.Groups {
+		counts[g.Name]++
+		multipliers[g.Name] = g.BillingMultiplier
+	}
+	if counts["Staff"] != 1 || multipliers["Staff"] != 0.3 {
+		t.Fatalf("published groups = %+v, want Staff once at 0.3", square.Groups)
+	}
+	if counts["Default"] != 1 || multipliers["Default"] != 1 {
+		t.Fatalf("published groups = %+v, want Default once at 1", square.Groups)
+	}
+}
+
 func TestPricingEndpointExposesResolvedPricingTiers(t *testing.T) {
 	in := newInstance(t)
 	admin := in.register("founder", "a-good-password")

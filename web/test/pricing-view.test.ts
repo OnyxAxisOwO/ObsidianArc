@@ -3,7 +3,7 @@ import { createApp, h, nextTick, type App } from 'vue';
 import { createMemoryHistory, createRouter, RouterView, type RouteLocationNormalized, type Router } from 'vue-router';
 import { changeLanguage, t } from '../src/composables/useI18n';
 import PricingView from '../src/views/PricingView.vue';
-import { adopt, forget, site, siteInfo } from '../src/stores/session';
+import { adopt, currentUser, forget, site, siteInfo } from '../src/stores/session';
 import type { PricingResponse } from '../src/lib/pricing';
 import { makeAccount } from './fixtures/account';
 
@@ -154,6 +154,12 @@ function rateGroups(card: HTMLElement): Array<{ bound: string; rates: Record<str
   });
 }
 
+function withoutApiName(entry: PricingResponse['models'][number]): PricingResponse['models'][number] {
+  const copy = { ...entry };
+  delete copy.api_name;
+  return copy;
+}
+
 function chipNamed(text: string): HTMLButtonElement {
   const found = [...host.querySelectorAll<HTMLButtonElement>('.oa-pricing-chip')]
     .find((chip) => chip.textContent?.trim().startsWith(text));
@@ -196,12 +202,12 @@ describe('the model square page', () => {
 
     expect(rateGroups(card)).toEqual([
       {
-        bound: '≤200k',
+        bound: `Input ≤200k`,
         rates: { Input: '10', Output: '20', 'Cache read / write': '10 / 10' },
         request: null,
       },
       {
-        bound: '>200k',
+        bound: `Input >200k`,
         rates: { Input: '2', Output: '4', 'Cache read / write': '2 / 2' },
         request: `${t('pricingRequest')}=0.5`,
       },
@@ -211,16 +217,25 @@ describe('the model square page', () => {
     await nextTick();
     expect(rateGroups(card)).toEqual([
       {
-        bound: '≤200k',
+        bound: `Input ≤200k`,
         rates: { Input: '5', Output: '10', 'Cache read / write': '5 / 5' },
         request: null,
       },
       {
-        bound: '>200k',
+        bound: `Input >200k`,
         rates: { Input: '1', Output: '2', 'Cache read / write': '1 / 1' },
         request: `${t('pricingRequest')}=0.25`,
       },
     ]);
+  });
+
+  it('explains progressive tier billing beside its brackets', async () => {
+    await mountPricing({ ...TIERED, models: [{ ...TIERED.models[0]!, pricing: { ...TIERED.models[0]!.pricing, tier_mode: 'progressive' } }] });
+    const card = cardNamed('Tiered Model');
+    expect(card.textContent).toContain(t('pricingTiered'));
+    expect(card.textContent).toContain(t('pricingTierProgressive'));
+    expect(card.textContent).toContain(t('pricingTierProgressiveNote'));
+    expect(rateGroups(card).map((group) => group.bound)).toEqual(['Input ≤200k', 'Input >200k']);
   });
 
   it('shows a distinct 1h cache rate and scopes the per-1M unit label to token rows', async () => {
@@ -278,28 +293,53 @@ describe('the model square page', () => {
 
   it('gives view-only rows no copyable id or button and keeps duplicate display names distinct', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const twinOne = {
+      ...withoutApiName(SQUARE.models[1]!),
+      display_name: 'Alpha Model',
+      description: 'A view-only twin',
+      usable: false,
+    };
+    const twinTwo = {
+      ...withoutApiName(SQUARE.models[1]!),
+      display_name: 'Alpha Model',
+      description: 'Another view-only twin',
+      usable: false,
+    };
     await mountPricing({
       ...SQUARE,
-      models: [
-        SQUARE.models[0]!,
-        {
-          ...SQUARE.models[1]!,
-          api_name: '',
-          display_name: 'Alpha Model',
-          description: 'A view-only twin',
-          usable: false,
-        },
-      ],
+      models: [SQUARE.models[0]!, twinOne, twinTwo],
     });
-    expect(cards()).toHaveLength(2);
-    const viewOnly = cards().find((card) => card.querySelector('.oa-pricing-badge.muted'))!;
-    expect(viewOnly).toBeTruthy();
-    expect(viewOnly.textContent).toContain('A view-only twin');
-    expect(viewOnly.querySelector('.oa-pricing-id')).toBeNull();
-    expect(viewOnly.querySelector('.oa-pricing-copy')).toBeNull();
+    expect(cards()).toHaveLength(3);
+    const viewOnly = cards().filter((card) => card.querySelector('.oa-pricing-badge.muted'));
+    expect(viewOnly).toHaveLength(2);
+    expect(viewOnly.map((card) => card.textContent)).toEqual([
+      expect.stringContaining('A view-only twin'),
+      expect.stringContaining('Another view-only twin'),
+    ]);
+    for (const card of viewOnly) {
+      expect(card.querySelector('.oa-pricing-id')).toBeNull();
+      expect(card.querySelector('.oa-pricing-copy')).toBeNull();
+    }
     expect(cardNamed('Alpha Model').querySelector('.oa-pricing-copy')).not.toBeNull();
     expect(host.querySelectorAll('.oa-pricing-copy')).toHaveLength(1);
     expect(warn.mock.calls.flat().join(' ')).not.toContain('Duplicate keys');
+
+    // Searching the literal word "undefined" must not match rows whose
+    // api_name the wire omitted.
+    const search = host.querySelector<HTMLInputElement>('.oa-pricing-search input')!;
+    search.value = 'undefined';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    await nextTick();
+    expect(cards()).toHaveLength(0);
+    expect(host.textContent).toContain(t('pricingEmpty'));
+  });
+
+  it('uses neutral empty copy when the catalogue itself is empty', async () => {
+    stubPricing(200, { models: [], groups: [{ name: 'Default', billing_multiplier: 1 }], default_group: 'Default' });
+    await mount();
+    await vi.waitFor(() => expect(host.textContent).toContain(t('pricingEmptyCatalogue')));
+    expect(host.textContent).not.toContain(t('pricingEmpty'));
+    expect(host.querySelector('.oa-pricing-state .oa-pricing-btn')).toBeNull();
   });
 
   it('filters by search and capability chips together and offers to clear filters', async () => {
@@ -366,6 +406,59 @@ describe('the model square page', () => {
     expect(host.textContent).toContain(`${t('pricingYourGroup')}: Slow (0.5x)`);
     expect(host.textContent).toContain(t('backToChat'));
     expect(ratesOf(cardNamed('Alpha Model')).Input).toBe('2');
+    // Slow was already in the published list, so it must not be duplicated.
+    expect(host.querySelectorAll('.oa-pricing-chips').item(0)?.querySelectorAll('.oa-pricing-chip')).toHaveLength(2);
+  });
+
+  it('merges a signed-in group missing from the published list so its chip and multiplier apply', async () => {
+    adopt(makeAccount({ username: 'ada', nickname: 'Ada' }));
+    await mountPricing({
+      ...SQUARE,
+      groups: [{ name: 'Default', billing_multiplier: 1 }],
+      current_group: { name: 'Staff', billing_multiplier: 0.25 },
+    });
+
+    expect(chipNamed('Staff').getAttribute('aria-pressed')).toBe('true');
+    expect(chipNamed('Staff').textContent).toContain('0.25x');
+    expect(host.querySelectorAll('.oa-pricing-chips').item(0)?.querySelectorAll('.oa-pricing-chip')).toHaveLength(2);
+    expect(host.textContent).toContain(`${t('pricingYourGroup')}: Staff (0.25x)`);
+    expect(ratesOf(cardNamed('Alpha Model')).Input).toBe('1');
+  });
+
+  it('falls back to the default group and hides the note when the current group has no name', async () => {
+    adopt(makeAccount({ username: 'ada', nickname: 'Ada' }));
+    await mountPricing({
+      ...SQUARE,
+      current_group: { name: '', billing_multiplier: 0.5 },
+    });
+
+    expect(chipNamed('Default').getAttribute('aria-pressed')).toBe('true');
+    expect(host.textContent).not.toContain(t('pricingYourGroup'));
+    expect(ratesOf(cardNamed('Alpha Model')).Input).toBe('4');
+  });
+
+  it('does not act on a late error response after the reader navigated away', async () => {
+    adopt(makeAccount({ username: 'ada', nickname: 'Ada' }));
+    let resolveFetch: (response: Response) => void = () => {};
+    const fetchMock = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    await mount();
+    await router.push('/');
+    await nextTick();
+    expect(router.currentRoute.value.path).toBe('/');
+    const signal = fetchMock.mock.calls[0]?.[1]?.signal;
+    expect(signal?.aborted).toBe(true);
+
+    resolveFetch(new Response(JSON.stringify({ error: { code: 'pricing_login_required', message: 'Sign in.' } }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await nextTick();
+    expect(router.currentRoute.value.path).toBe('/');
+    expect(currentUser.value).not.toBeNull();
   });
 
   it('sends a refused anonymous visitor to sign in with the page as next', async () => {

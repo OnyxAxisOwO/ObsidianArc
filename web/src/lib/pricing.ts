@@ -50,7 +50,8 @@ export interface PricingQuote {
 }
 
 export interface PricingModel {
-  api_name: string;
+  /** Omitted on view-only rows, which have no copyable public id. */
+  api_name?: string;
   display_name: string;
   description: string;
   avatar: string;
@@ -132,17 +133,27 @@ export function resolveRates(quote: PricingQuote): ResolvedRates {
     const cacheWrite = p.cache_write_per_m < 0 ? input : nonNegative(p.cache_write_per_m);
     const cacheWrite1h = p.cache_write_1h_per_m < 0 ? cacheWrite : nonNegative(p.cache_write_1h_per_m);
     // Each bracket arrives already resolved at group multiplier 1, including
-    // its model/tier multiplier and inherited thinking/cache rates.
-    const tiers: ResolvedTier[] = (quote.tiers ?? []).map((tier) => ({
-      upToTokens: Math.max(0, Math.trunc(tier.up_to_tokens) || 0),
-      input: nonNegative(tier.input_price_per_m),
-      output: nonNegative(tier.output_price_per_m),
-      thinking: nonNegative(tier.thinking_price_per_m),
-      cacheRead: nonNegative(tier.cache_read_price_per_m),
-      cacheWrite: nonNegative(tier.cache_write_per_m),
-      cacheWrite1h: nonNegative(tier.cache_write_1h_per_m),
-      request: nonNegative(tier.request_price),
-    }));
+    // its model/tier multiplier and inherited rates; resolving -1 markers here
+    // too (thinking -> output, cache -> input) keeps an unresolved tier from
+    // displaying negative prices.
+    const tiers: ResolvedTier[] = (quote.tiers ?? []).map((tier) => {
+      const tierInput = nonNegative(tier.input_price_per_m);
+      const tierOutput = nonNegative(tier.output_price_per_m);
+      const tierThinking = tier.thinking_price_per_m < 0 ? tierOutput : nonNegative(tier.thinking_price_per_m);
+      const tierCacheRead = tier.cache_read_price_per_m < 0 ? tierInput : nonNegative(tier.cache_read_price_per_m);
+      const tierCacheWrite = tier.cache_write_per_m < 0 ? tierInput : nonNegative(tier.cache_write_per_m);
+      const tierCacheWrite1h = tier.cache_write_1h_per_m < 0 ? tierCacheWrite : nonNegative(tier.cache_write_1h_per_m);
+      return {
+        upToTokens: Math.max(0, Math.trunc(tier.up_to_tokens) || 0),
+        input: tierInput,
+        output: tierOutput,
+        thinking: tierThinking,
+        cacheRead: tierCacheRead,
+        cacheWrite: tierCacheWrite,
+        cacheWrite1h: tierCacheWrite1h,
+        request: nonNegative(tier.request_price),
+      };
+    });
     const tiered = !!quote.tiered || tiers.length > 0;
     return {
       mode: 'per_million',
@@ -235,7 +246,7 @@ export function filterModels(
   const needle = query.trim().toLowerCase();
   return models.filter((model) => {
     if (needle) {
-      const haystack = `${model.api_name}\n${model.display_name}\n${model.description}`.toLowerCase();
+      const haystack = `${model.api_name ?? ''}\n${model.display_name}\n${model.description}`.toLowerCase();
       if (!haystack.includes(needle)) return false;
     }
     return capabilities.every((capability) => hasCapability(model, capability));

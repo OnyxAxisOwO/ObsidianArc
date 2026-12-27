@@ -198,6 +198,22 @@ func (h *Handlers) square(w http.ResponseWriter, r *http.Request) error {
 			BillingMultiplier: effectiveGroupMultiplier(record.BillingMultiplier),
 		})
 	}
+	// A signed-in account's own group is already disclosed in current_group,
+	// even when that group reaches no visible model (an administrator in a
+	// grant-less group, for example). Include it in the switch list when it
+	// is absent so the selected chip and the quoted multiplier agree.
+	if signedIn && current != nil && current.Name != "" {
+		present := false
+		for _, group := range squareGroups {
+			if group.Name == current.Name {
+				present = true
+				break
+			}
+		}
+		if !present {
+			squareGroups = append(squareGroups, *current)
+		}
+	}
 	return httpx.WriteJSON(w, http.StatusOK, SquareResponse{
 		Models:       models,
 		Groups:       squareGroups,
