@@ -227,8 +227,8 @@ a handful of `ref`s in `stores/session.ts` and `chat/useChat.ts`.
 | --- | --- | --- |
 | Idle resident memory (SQLite, no traffic) | < 30 MB | ~16 MB |
 | Cold start to serving | < 100 ms | 28 ms |
-| Binary (SQLite + embedded SPA) | < 30 MB | 29.34 MB (25.64 MB using `-tags nosqlite`, Linux amd64, Go 1.27.5), including 0.45 MB of precompressed frontend assets and 0.41 MB of embedded zone data. |
-| Frontend, on the wire | < 135 kB | 175.10 kB with brotli (154.49 JS + 20.61 CSS), 207.61 kB with gzip. The enforced gzip budget is 210 kB. |
+| Binary (SQLite + embedded SPA) | < 30 MB | 29.35 MB (25.65 MB using `-tags nosqlite`, Linux amd64, Go 1.27.5), including 0.45 MB of precompressed frontend assets and 0.41 MB of embedded zone data. |
+| Frontend, on the wire | < 135 kB | 175.08 kB with brotli (154.47 JS + 20.61 CSS), 207.63 kB with gzip. The enforced gzip budget is 210 kB. |
 | Background goroutines at idle | 3 | 3 (request log, janitor, backup scheduler) |
 | Under load, 200 streamed turns at 20 concurrent | — | ~54 MB peak, 11 OS threads |
 
@@ -247,7 +247,7 @@ The backoffice adds 180.81 kB JS + 15.86 kB CSS gzip. Linux amd64, Go 1.27.3,
 `-trimpath -ldflags="-s -w"`: 28,340,384 bytes (24,637,600 with `-tags nosqlite`);
 the brotli copies total 421,422 bytes. There are still 21 core assets.
 
-Remeasured on 2026-12-26 after adding the model square (/pricing), with per-model reachable groups for the group switcher, resolved tier brackets, progressive tier notes and the cache-1h column on its cards: the build has 24 core assets, PricingView adds 4.02 kB JS + 1.26 kB CSS gzip fetched only for that page, the Chinese dictionary is 21.95 kB gzip, the backoffice Chinese 40.59 kB gzip, and the backoffice 186.56 kB JS + 16.11 kB CSS gzip. First paint is 207.61 kB gzip and 175.10 kB brotli (154.49 JS + 20.61 CSS), within the unchanged 210 kB budget. All 26 precompressed brotli copies total 445,160 bytes. Go 1.27.5 with `-trimpath -ldflags="-s -w"` produced 29,339,911 bytes for Linux amd64 and 25,641,223 bytes with `-tags nosqlite`.
+Remeasured on 2026-12-27 after updating the model square (/pricing), with per-model reachable groups for the group switcher, resolved tier brackets, progressive tier notes and the cache-1h column on its cards: the build has 24 core assets, PricingView adds 4.46 kB JS + 1.26 kB CSS gzip fetched only for that page, the Chinese dictionary is 21.89 kB gzip, the backoffice Chinese 40.36 kB gzip, and the backoffice 185.44 kB JS + 15.88 kB CSS gzip. First paint is 207.63 kB gzip and 175.08 kB brotli (154.47 JS + 20.61 CSS), within the unchanged 210 kB budget. All 26 precompressed brotli copies total 445,482 bytes. Go 1.27.5 with `-trimpath -ldflags="-s -w"` produced 29,348,103 bytes for Linux amd64 and 25,645,319 bytes with `-tags nosqlite`.
 
 Remeasured on 2026-11-08 after adding optional API request-body recording: 28,324,000 bytes Linux amd64 (24,625,312 without SQLite), first paint 207.96 kB gzip / 174.88 kB brotli. Recording is off by default, capped at 256 KiB per request and loaded separately from log listings.
 
