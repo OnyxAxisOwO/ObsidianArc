@@ -232,6 +232,11 @@
   line-height: 1.5;
 }
 
+.oa-pricing .oa-pricing-badge.secondary {
+  background: var(--ai-surface-container);
+  color: var(--ai-text-secondary);
+}
+
 .oa-pricing .oa-pricing-badge.muted {
   background: var(--ai-surface-container-high);
   color: var(--ai-text-secondary);
@@ -272,6 +277,16 @@
 .oa-pricing .oa-pricing-rates.oa-pricing-request {
   padding-top: 0;
   border-top: none;
+}
+
+/* Per-image and per-request audio prices are one-off unit charges, not token
+ * brackets: frame them as a quiet summary box apart from the rate table below. */
+.oa-pricing .oa-pricing-rates.oa-pricing-image,
+.oa-pricing .oa-pricing-rates.oa-pricing-audio {
+  padding: 8px 10px;
+  border-top: none;
+  border-radius: 11px;
+  background: var(--ai-surface-container);
 }
 
 .oa-pricing .oa-pricing-rate {

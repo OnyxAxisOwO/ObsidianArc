@@ -63,10 +63,12 @@ const AUDIO_CAPS: ReadonlyArray<{ id: CapabilityFilter; labelKey: StringKey; end
   { id: 'transcription', labelKey: 'pricingTranscription', endpoint: '/v1/audio/transcriptions' },
 ];
 
-const BADGES: ReadonlyArray<{ endpoint: string; labelKey: StringKey }> = [
-  { endpoint: '/v1/chat/completions', labelKey: 'pricingBadgeOpenAI' },
-  { endpoint: '/v1/responses', labelKey: 'pricingBadgeResponses' },
-  { endpoint: '/v1/messages', labelKey: 'pricingBadgeAnthropic' },
+const BADGES: ReadonlyArray<{ endpoint: string; labelKey: StringKey; secondary?: boolean }> = [
+  // Protocol routes and metadata step back in neutral secondary badges so the
+  // model's capabilities stand out; image and audio capabilities stay primary.
+  { endpoint: '/v1/chat/completions', labelKey: 'pricingBadgeOpenAI', secondary: true },
+  { endpoint: '/v1/responses', labelKey: 'pricingBadgeResponses', secondary: true },
+  { endpoint: '/v1/messages', labelKey: 'pricingBadgeAnthropic', secondary: true },
   { endpoint: '/v1/audio/speech', labelKey: 'pricingSpeech' },
   { endpoint: '/v1/audio/transcriptions', labelKey: 'pricingTranscription' },
   { endpoint: '/v1/images/generations', labelKey: 'pricingImages' },
@@ -89,7 +91,7 @@ interface Card {
   image: RateRow | null;
   audio: RateRow | null;
   groups: RateGroup[];
-  badges: StringKey[];
+  badges: Array<{ key: string; labelKey: StringKey; secondary: boolean }>;
   tiered: boolean;
   progressive: boolean;
   tierModeKey: StringKey;
@@ -230,7 +232,7 @@ const cards = computed<Card[]>(() => visible.value.map((model, index) => {
     // Pure audio rows settle per request, so their token brackets and
     // per-million unit label are not shown; valid image pricing stays.
     groups: audioCard ? [] : groupsFor(rates),
-    badges: BADGES.filter((badge) => model.endpoints.includes(badge.endpoint)).map((badge) => badge.labelKey),
+    badges: BADGES.filter((badge) => model.endpoints.includes(badge.endpoint)).map((badge) => ({ key: badge.endpoint, labelKey: badge.labelKey, secondary: badge.secondary === true })),
     tiered: audioCard ? false : rates.tiered,
     progressive: audioCard ? false : rates.tiered && rates.tierMode === 'progressive',
     tierModeKey: tierModeKey(rates),
@@ -396,11 +398,11 @@ onMounted(() => { void load(); });
             </template>
             <p v-if="card.model.description" class="oa-pricing-desc">{{ card.model.description }}</p>
             <div class="oa-pricing-badges">
-              <span v-for="key in card.badges" :key="key" class="oa-pricing-badge">{{ t(key) }}</span>
-              <span v-if="card.tiered" class="oa-pricing-badge">
+              <span v-for="badge in card.badges" :key="badge.key" class="oa-pricing-badge" :class="{ secondary: badge.secondary }">{{ t(badge.labelKey) }}</span>
+              <span v-if="card.tiered" class="oa-pricing-badge secondary">
                 {{ t('pricingTiered') }} · {{ t(card.tierModeKey) }}
               </span>
-              <span v-if="card.model.context_window > 0" class="oa-pricing-badge">
+              <span v-if="card.model.context_window > 0" class="oa-pricing-badge secondary">
                 {{ t('specContext') }} {{ compactNumber(card.model.context_window) }}
               </span>
             </div>

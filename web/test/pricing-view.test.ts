@@ -456,6 +456,38 @@ describe('the model square page', () => {
     expect(card.querySelectorAll('.oa-pricing-image')).toHaveLength(1);
   });
 
+  it('de-emphasises protocol and metadata badges without touching the view-only marker', async () => {
+    const base = SQUARE.models[0]!;
+    await mountPricing({
+      ...SQUARE,
+      models: [{
+        ...base,
+        display_name: 'Layered Model',
+        context_window: 64000,
+        supports_image_gen: true,
+        endpoints: ['/v1/chat/completions', '/v1/responses', '/v1/images/generations'],
+        pricing: {
+          ...base.pricing,
+          tiered: true,
+          tiers: [
+            { up_to_tokens: 4096, input_price_per_m: 1, output_price_per_m: 2, request_price: 0, multiplier: 1 },
+            { up_to_tokens: 0, input_price_per_m: 2, output_price_per_m: 4, request_price: 0, multiplier: 1 },
+          ],
+        },
+      }],
+    });
+    const card = cardNamed('Layered Model');
+    const badge = (label: string) => [...card.querySelectorAll('.oa-pricing-badge')].find((el) => el.textContent?.trim() === label)!;
+    const contextBadge = [...card.querySelectorAll('.oa-pricing-badge')].find((el) => el.textContent?.includes(t('specContext')))!;
+
+    expect(badge(t('pricingImages')).classList.contains('secondary')).toBe(false);
+    expect(badge(t('pricingBadgeOpenAI')).classList.contains('secondary')).toBe(true);
+    expect(badge(t('pricingBadgeResponses')).classList.contains('secondary')).toBe(true);
+    expect(badge(`${t('pricingTiered')} · ${t('pricingTierFlat')}`).classList.contains('secondary')).toBe(true);
+    expect(contextBadge.classList.contains('secondary')).toBe(true);
+    expect(card.querySelectorAll('.oa-pricing-badge.muted')).toHaveLength(0);
+  });
+
   it('keeps image pricing separate from every chat tier instead of sharing the first bracket', async () => {
     await mountPricing({
       ...SQUARE,
