@@ -115,6 +115,10 @@ export interface SiteInfo {
   allow_archive_conversations?: boolean;
   /** Whether the operator offers the per-message web search switch. */
   web_search?: boolean;
+  /** Whether the model square and its pricing endpoint are published. */
+  pricing_enabled?: boolean;
+  /** Whether signed-out visitors may read the model square. */
+  pricing_public?: boolean;
   // True while the instance has no accounts at all: the first person to
   // register becomes the administrator.
   setup_required: boolean;

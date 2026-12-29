@@ -32,6 +32,8 @@
   "chat.allow_archive": "true",
   "feedback.show_staff_name": "true",
   "api.enabled": "true",
+  "pricing.enabled": "true",
+  "pricing.public": "true",
   "attachments.max_mb": "6",
   "attachments.retain": "false",
   "images.history": "true",

@@ -8,11 +8,11 @@ import OaMenuItem from '@/components/OaMenuItem.vue';
 import OaScrollArea from '@/components/OaScrollArea.vue';
 import { t } from '@/composables/useI18n';
 import { usePanelExit } from '@/composables/usePanelExit';
-import { IconArchive, IconChart, IconGear, IconImage, IconInfo, IconKey, IconLogout, IconMessage, IconPulse, IconSliders, IconTerminal, IconTrophy } from '@/icons';
+import { IconArchive, IconChart, IconGear, IconImage, IconInfo, IconKey, IconLayers, IconLogout, IconMessage, IconPulse, IconSliders, IconTerminal, IconTrophy } from '@/icons';
 import { displayName } from '@/lib/account';
 import { userPanels } from '@/plugins/registry';
 import { feedbackUnread } from '@/stores/feedback';
-import { forget, isAdmin } from '@/stores/session';
+import { forget, isAdmin, siteInfo } from '@/stores/session';
 import { panelAllowed } from '@/views/panels';
 import '@/styles/account-menu.scss';
 
@@ -144,6 +144,13 @@ async function signOut(close: () => void): Promise<void> {
           </OaMenuItem>
           <OaMenuItem :title="t('apiKeys')" @click="openPanel(close, '/keys')">
             <template #leading><IconKey :size="14" /></template>
+          </OaMenuItem>
+          <OaMenuItem
+            v-if="siteInfo.pricing_enabled"
+            :title="t('modelSquare')"
+            @click="go(close, '/pricing')"
+          >
+            <template #leading><IconLayers :size="14" /></template>
           </OaMenuItem>
           <!-- Hidden only when the group has it switched off; a server too
                old to say is not a refusal. -->

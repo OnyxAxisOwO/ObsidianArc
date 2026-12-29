@@ -27,6 +27,8 @@ var refusedByRule = map[string]string{
 	settings.PrivacyRequired:            "yes",
 	settings.LandingMode:                "nowhere",
 	settings.ProfileShowSignupUserAgent: "invalid",
+	settings.PricingEnabled:             "maybe",
+	settings.PricingPublic:              "maybe",
 	settings.AvatarProvider:             "invalid",
 	settings.SiteAuthCardPosition:       "nowhere",
 	settings.PWAThemeColor:              "red",

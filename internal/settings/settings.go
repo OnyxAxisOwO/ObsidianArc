@@ -289,8 +289,15 @@ const (
 	WebSearchEndpoint = "chat.web_search_endpoint"
 	WebSearchResults  = "chat.web_search_results"
 	APIEnabled        = "api.enabled"
-	AttachmentMaxMB   = "attachments.max_mb"
-	AttachmentRetain  = "attachments.retain"
+	// The model square: the public /pricing page and the read-only
+	// /api/pricing endpoint behind it. Both default on because the square is
+	// a public catalogue by design; pricing.public only decides whether a
+	// session is required, while pricing.enabled takes the surface away
+	// altogether.
+	PricingEnabled   = "pricing.enabled"
+	PricingPublic    = "pricing.public"
+	AttachmentMaxMB  = "attachments.max_mb"
+	AttachmentRetain = "attachments.retain"
 	// Whether the generation lab keeps what it makes. Off, a picture is shown
 	// once in the answer and never stored: no attachment, no history row.
 	ImageHistory         = "images.history"
@@ -928,7 +935,12 @@ var Defaults = map[string]string{
 	// Off until an operator says otherwise: it opens a second way to spend
 	// the instance's provider credit, one that no longer goes through a
 	// browser session.
-	APIEnabled:      "false",
+	APIEnabled: "false",
+	// On: a fresh upgrade already offers the model square, which is a
+	// public catalogue rather than an instance secret. An operator closes
+	// anonymous access or removes the square with the two switches above.
+	PricingEnabled:  "true",
+	PricingPublic:   "true",
 	AttachmentMaxMB: "6",
 	// Off, so an image reaches the provider and is then dropped. Turning it
 	// on makes this server the durable home of every picture anyone sends,

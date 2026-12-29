@@ -54,6 +54,10 @@ import { loadImageLab, panelAllowed, resolveSidePanel } from '@/views/panels';
 const routes: RouteRecordRaw[] = [
   { path: '/login', component: AuthView, props: { mode: 'login' } },
   { path: '/register', component: AuthView, props: { mode: 'register' } },
+  // The model square: a top-level page because a visitor without a session
+  // may read it, and lazy so its cards and stylesheet stay off the first
+  // paint of everyone who came only to chat.
+  { path: '/pricing', component: () => import('@/views/PricingView.vue') },
   // Public: the link is opened out of a mail client, quite possibly in a
   // browser that has never signed in here.
   { path: '/verify', component: VerifyView },
@@ -219,6 +223,17 @@ router.beforeEach((to) => {
   // site is waiting on.
   if (needsSession && !signedIn) {
     return { path: '/login', query: { next: to.fullPath }, replace: true };
+  }
+
+  // The model square reads its two switches from /api/site, which boot has
+  // already loaded. A disabled square goes home; closing public access sends
+  // a signed-out visitor to sign in and back here, never in a loop because
+  // the signed-in account passes this check regardless.
+  if (to.path === '/pricing') {
+    if (!siteInfo.value.pricing_enabled) return { path: '/', replace: true };
+    if (!signedIn && !siteInfo.value.pricing_public) {
+      return { path: '/login', query: { next: to.fullPath }, replace: true };
+    }
   }
 
   // Halfway through signing in: the password was right and the code is

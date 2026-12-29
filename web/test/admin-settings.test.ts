@@ -107,6 +107,27 @@ describe('admin settings payload', () => {
     expect(button(actions, t('saved')).disabled).toBe(false);
   });
 
+  it('submits only the changed model square switch', async () => {
+    vi.spyOn(adminApi, 'settings').mockResolvedValue({ settings: { ...settingsFixture } });
+    const save = vi.spyOn(adminApi, 'saveSettings').mockResolvedValue({ settings: { ...settingsFixture } });
+    await mountSettings();
+
+    await selectCategory(t('controlIntegrations'));
+    const boxes = host.querySelectorAll<HTMLInputElement>('#apiKeys input[type="checkbox"]');
+    expect(boxes).toHaveLength(3);
+    expect(boxes[0]!.checked).toBe(true);
+    expect(boxes[1]!.checked).toBe(true);
+    expect(boxes[2]!.checked).toBe(true);
+    boxes[2]!.click();
+    await nextTick();
+    expectSaveState(true);
+
+    button(actions, t('save')).click();
+    await settle();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith({ 'pricing.public': 'false' });
+  });
+
   it.each([
     { label: 'an edited value', input: '15', expected: '15' },
     { label: 'the default after clearing the field', input: '', expected: '40' },

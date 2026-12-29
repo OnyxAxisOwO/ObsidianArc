@@ -6,7 +6,9 @@ import (
 	"net/http"
 
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/auth"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/group"
 	"github.com/OnyxAxisOwO/ObsidianArc/internal/httpx"
+	"github.com/OnyxAxisOwO/ObsidianArc/internal/settings"
 )
 
 // Handlers serves the model list a signed-in user is allowed to see.
@@ -20,6 +22,10 @@ type Handlers struct {
 	// Set by the wiring when the operator has something to publish. Nil is
 	// the ordinary case and costs nothing.
 	Liveness func(ctx context.Context) map[string]Liveness
+	// The model square's switches and group catalogue. Nil keeps /api/pricing
+	// switched off, which is what a bare handler in a test gets.
+	Settings *settings.Service
+	Groups   *group.Store
 }
 
 func NewHandlers(models *Store) *Handlers { return &Handlers{models: models} }
@@ -42,6 +48,7 @@ type Liveness struct {
 
 func (h *Handlers) Routes(mux *http.ServeMux) {
 	mux.Handle("GET /api/models", auth.RequireUser(httpx.Wrap(h.list)))
+	mux.HandleFunc("GET /api/pricing", httpx.Wrap(h.square))
 }
 
 // Public carries the same API-facing identifier as /v1/models, so a reader

@@ -836,6 +836,43 @@ func (s *Store) ListForUser(ctx context.Context, groupID string, isAdmin bool) (
 	return collect(rows, true, true)
 }
 
+// RouteProviderKinds resolves the provider kind of each route target model in
+// one batched query for the unique target ids. Targets whose provider is
+// disabled or whose model is disabled are left out: Authorize refuses those
+// routes, so callers must not present them as callable. Missing ids (dangling
+// routes) are likewise absent rather than an error.
+func (s *Store) RouteProviderKinds(ctx context.Context, targetIDs []string) (map[string]adapter.Kind, error) {
+	out := make(map[string]adapter.Kind, len(targetIDs))
+	if len(targetIDs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(targetIDs)), ", ")
+	args := make([]any, 0, len(targetIDs)+1)
+	for _, id := range targetIDs {
+		args = append(args, id)
+	}
+	args = append(args, true, true)
+	rows, err := s.db.Query(ctx,
+		`SELECT m.id, p.kind FROM models m JOIN providers p ON p.id = m.provider_id
+		 WHERE m.id IN (`+placeholders+`) AND m.enabled = ? AND p.enabled = ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("model: route provider kinds: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var kind adapter.Kind
+		if err := rows.Scan(&id, &kind); err != nil {
+			return nil, fmt.Errorf("model: scan route provider kind: %w", err)
+		}
+		out[id] = kind
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("model: route provider kinds: %w", err)
+	}
+	return out, nil
+}
+
 // FindAPIModel resolves one API-facing model name without materialising full
 // model and provider rows for the whole catalogue on every generation.
 //
@@ -1417,6 +1454,39 @@ func (s *Store) AllGroupGrants(ctx context.Context, q database.Queryer) (map[str
 		out[groupID] = append(out[groupID], g)
 	}
 	return out, rows.Err()
+}
+
+// ModelGroupIDs returns, for each listed model id, the ids of groups with an
+// explicit group_models row (use or view). It is one query over every listed
+// model so a listing never issues a lookup per model.
+func (s *Store) ModelGroupIDs(ctx context.Context, modelIDs []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if len(modelIDs) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(modelIDs)), ", ")
+	args := make([]any, 0, len(modelIDs)+2)
+	for _, id := range modelIDs {
+		args = append(args, id)
+	}
+	args = append(args, AccessUse, AccessView)
+	rows, err := s.db.Query(ctx,
+		`SELECT model_id, group_id FROM group_models WHERE model_id IN (`+placeholders+`) AND access IN (?, ?)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("model: model group ids: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var modelID, groupID string
+		if err := rows.Scan(&modelID, &groupID); err != nil {
+			return nil, fmt.Errorf("model: model group ids scan: %w", err)
+		}
+		out[modelID] = append(out[modelID], groupID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("model: model group ids: %w", err)
+	}
+	return out, nil
 }
 
 // SetGroupModels replaces a group's grants wholesale. A nil q runs it in its

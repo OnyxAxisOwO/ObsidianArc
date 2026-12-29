@@ -11,13 +11,13 @@ import { zhAdmin } from '../src/i18n.admin.zh';
 //
 // The main entry bundle must not pull in the lazy-loaded chunks: the admin
 // shell, the terminal, the Chinese dictionary and the backoffice's half of it,
-// the LaTeX renderer, the public front page and the landing page. Those seven
-// are the only splits this project has, and each is deliberate — a quarter of
-// the code most accounts can never reach, a panel every account may open and
-// few ever will, a dictionary only half the readers need and a part of it only
-// the Chinese-reading administrators do, a renderer only a maths answer wakes,
-// a marketing page and a landing page only an instance that has chosen one
-// ever draws.
+// the LaTeX renderer, the public front page, the landing page, the model
+// square, the account menu content, the folder list, the model details sheet,
+// the image lab and provider sign-up completion. Each split is deliberate — a
+// quarter of the code most accounts can never reach, a panel every account may
+// open and few ever will, a dictionary only half the readers need and a part
+// of it only the Chinese-reading administrators do, a renderer only a maths
+// answer wakes, pages only some visitors open, and screens loaded on demand.
 describe('code splitting invariants in production bundle', () => {
   const assetsDir = path.resolve(__dirname, '../../internal/web/dist/assets');
 
@@ -73,12 +73,13 @@ describe('code splitting invariants in production bundle', () => {
     expect(pluginFiles, `plugin chunks: ${pluginFiles.join(', ')}`).toHaveLength(pluginNames.length);
     const core = files.filter((f) => !pluginFiles.includes(f));
 
-    // Exactly twenty-two besides the plugins', and deliberately exact: the project ships no fonts, no
-    // images and no other chunks, so an extra file is either a split that
-    // was not meant to happen or an asset nobody decided to ship. Route-level
-    // splitting in particular produces a dozen of these on its own and is
-    // switched off for everything but the backoffice and the terminal — see
-    // src/router. It was five until the terminal moved out of the backoffice
+    // Exactly twenty-four besides the plugins', and deliberately exact: the
+    // project ships no fonts, no images and no other chunks, so an extra file
+    // is either a split that was not meant to happen or an asset nobody
+    // decided to ship. Route-level splitting in particular produces a dozen
+    // of these on its own and is switched off for everything but the lazy
+    // routes and panels listed below — see src/router. It was five until the
+    // terminal moved out of the backoffice
     // into every account's menu, six until the front page arrived, and seven
     // when the landing page moved out of RootView's static imports.
     // Nine since the backoffice's own stylesheet moved out of the entry's:
@@ -100,13 +101,17 @@ describe('code splitting invariants in production bundle', () => {
     // Eighteen since the account menu content and folder management each
     // gained a script and stylesheet, fetched only when opened or needed.
     // Provider sign-up completion is fetched only when an identity needs it.
+    // Twenty-four since the model square's page and stylesheet became a lazy
+    // route pair, fetched only by readers who open /pricing.
     expect(files.filter((f) => /^CompleteSignupView-[^.]+\.js$/.test(f))).toHaveLength(1);
+    expect(files.filter((f) => /^PricingView-[^.]+\.js$/.test(f))).toHaveLength(1);
+    expect(files.filter((f) => /^PricingView-[^.]+\.css$/.test(f))).toHaveLength(1);
     // Model details and their stylesheet arrive only after an information click.
     for (const extension of ['js', 'css']) {
       expect(files.filter((file) => new RegExp(`^ModelInfo-[^.]+\\.${extension}$`).test(file))).toHaveLength(1);
     }
     expect(files.filter((file) => /^ImageLabPanel-[^.]+\.js$/.test(file))).toHaveLength(1);
-    expect(core, `unexpected build output: ${core.join(', ')}`).toHaveLength(22);
+    expect(core, `unexpected build output: ${core.join(', ')}`).toHaveLength(24);
 
     const indexJs = files.filter((f) => /^index-[^.]+\.js$/.test(f));
     const indexCss = files.filter((f) => /^index-[^.]+\.css$/.test(f));
@@ -121,6 +126,8 @@ describe('code splitting invariants in production bundle', () => {
     const frontCss = files.filter((f) => /^FrontPage-[^.]+\.css$/.test(f));
     const landingJs = files.filter((f) => /^LandingView-[^.]+\.js$/.test(f));
     const landingCss = files.filter((f) => /^LandingView-[^.]+\.css$/.test(f));
+    const pricingJs = files.filter((f) => /^PricingView-[^.]+\.js$/.test(f));
+    const pricingCss = files.filter((f) => /^PricingView-[^.]+\.css$/.test(f));
 
     expect(indexJs.length).toBe(1);
     expect(indexCss.length).toBe(1);
@@ -135,6 +142,8 @@ describe('code splitting invariants in production bundle', () => {
     expect(frontCss.length).toBe(1);
     expect(landingJs.length).toBe(1);
     expect(landingCss.length).toBe(1);
+    expect(pricingJs.length).toBe(1);
+    expect(pricingCss.length).toBe(1);
     for (const owner of ['AccountMenuContent', 'ProjectList']) {
       for (const extension of ['js', 'css']) {
         expect(files.filter((file) => new RegExp(`^${owner}-[^.]+\\.${extension}$`).test(file))).toHaveLength(1);
@@ -275,6 +284,23 @@ describe('code splitting invariants in production bundle', () => {
     expect(indexCss).not.toMatch(/\.oa-landing(?!-brand)/);
     expect(indexCss).toContain('.oa-landing-brand');
     expect(frontCss + landingCss).not.toContain('.oa-landing-brand');
+  });
+
+  it('gives the model square its own lazy chunk and stylesheet', () => {
+    const files = builtAssets();
+    const read = (re: RegExp) => fs.readFileSync(path.join(assetsDir, files.find((f) => re.test(f))!), 'utf8');
+    const indexCss = read(/^index-[^.]+\.css$/);
+    const indexJs = read(/^index-[^.]+\.js$/);
+    const pricingCss = read(/^PricingView-[^.]+\.css$/);
+    const pricingJs = read(/^PricingView-[^.]+\.js$/);
+
+    expect(pricingCss).toContain('.oa-pricing');
+    expect(indexCss).not.toContain('.oa-pricing');
+    expect(indexJs).not.toContain('oa-pricing');
+    expect(pricingJs).toContain('oa-pricing');
+    const pricing = rulesDrawnElsewhere('PricingView', new Set());
+    expect(pricing.selectors).toBeGreaterThan(30);
+    expect(pricing.shared, 'rules in the model square stylesheet that another screen can draw').toEqual([]);
   });
 
   it('keeps admin, Chinese translation, and math renderer out of the main bundle', () => {

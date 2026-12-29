@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createApp, nextTick, type App as VueApp } from 'vue';
 import App from '../src/App.vue';
 import { router } from '../src/router';
-import { adopt, forget, site, siteInfo } from '../src/stores/session';
+import { adopt, currentUser, forget, site, siteInfo } from '../src/stores/session';
 import type { Account } from '../src/api/auth';
 import { conversations } from '../src/chat/useChat';
 import { changeLanguage, t } from '../src/composables/useI18n';
@@ -111,6 +111,7 @@ const EMPTY_BODIES: Array<[RegExp, unknown]> = [
   [/\/api\/usage\/cards/, { cards: [] }],
   [/\/api\/usage\/me$/, { unlimited: true, windows: [] }],
   [/\/api\/models/, { models: [] }],
+  [/\/api\/pricing/, { models: [], groups: [{ name: 'Default', billing_multiplier: 1 }], default_group: 'Default' }],
 ];
 
 // The table is read top-down, and `/usage` also matches `/usage/records`, so
@@ -268,6 +269,63 @@ describe('the application, mounted', () => {
   it('sends a visitor asking for a panel to the sign-in card', async () => {
     await mountAt('/keys');
     expect(router.currentRoute.value.path).toBe('/login');
+  });
+
+  it('renders the model square for an anonymous visitor when published', async () => {
+    site.value = { ...siteInfo.value, pricing_enabled: true, pricing_public: true };
+    await mountAt('/pricing');
+    expect(router.currentRoute.value.path).toBe('/pricing');
+    expect(host.querySelector('.oa-pricing')).not.toBeNull();
+  });
+
+  it('sends a signed-out visitor to sign-in when the model square is not public', async () => {
+    site.value = { ...siteInfo.value, pricing_enabled: true, pricing_public: false };
+    await mountAt('/pricing');
+    expect(router.currentRoute.value.path).toBe('/login');
+    expect(router.currentRoute.value.query['next']).toBe('/pricing');
+  });
+
+  it('takes a disabled model square away without looping', async () => {
+    site.value = { ...siteInfo.value, pricing_enabled: false, pricing_public: true };
+    await mountAt('/pricing');
+    expect(router.currentRoute.value.path).toBe('/login');
+  });
+
+  it('drops a stale session and lands on sign-in when the square requires one', async () => {
+    site.value = { ...siteInfo.value, pricing_enabled: true, pricing_public: false };
+    adopt(ACCOUNT);
+    const served = vi.mocked(fetch).getMockImplementation();
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/api/pricing')) {
+        return Promise.resolve(new Response(JSON.stringify({ error: { code: 'pricing_login_required', message: 'Sign in to view pricing.' } }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      }
+      return served!(input, init);
+    }));
+    await mountAt('/pricing');
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/login'));
+    expect(router.currentRoute.value.query['next']).toBe('/pricing');
+    expect(currentUser.value).toBeNull();
+    expect(host.querySelector('.oa-auth-card')).not.toBeNull();
+  });
+
+  it('takes a disabled model square away from a signed-in account', async () => {
+    site.value = { ...siteInfo.value, pricing_enabled: false, pricing_public: true };
+    adopt(ACCOUNT);
+    await mountAt('/pricing');
+    expect(router.currentRoute.value.path).toBe('/');
+    expect(host.querySelector('.ai-chat-sidebar')).not.toBeNull();
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/api/pricing'))).toBe(false);
+  });
+
+  it('returns to the model square after signing in with next=/pricing', async () => {
+    site.value = { ...siteInfo.value, pricing_enabled: true, pricing_public: false };
+    adopt(ACCOUNT);
+    await mountAt('/login?next=/pricing');
+    expect(router.currentRoute.value.path).toBe('/pricing');
+    expect(host.querySelector('.oa-pricing')).not.toBeNull();
   });
 
   it('refuses the backoffice to an ordinary account, over the chat', async () => {
